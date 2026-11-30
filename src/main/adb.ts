@@ -332,6 +332,17 @@ export class AdbClient {
     return out
   }
 
+  /**
+   * Android 11+ 无线调试配对：`adb pair HOST:PORT CODE`。
+   *
+   * ★ 配对端口 ≠ 连接端口：手机「使用配对码配对设备」弹窗里给的是**配对端口**（随机），
+   * 配对成功后要用「无线调试」页上的 **IP:端口**（另一个随机端口）去 adb connect。
+   * 配对是一次性的（同一台 PC 的密钥只需配一次），之后直接 connect 即可。
+   * 超时放宽到 60s：配对码输错时 adb 会先重试再报 `Failed to pair`，等太久没意义但太短会误杀。
+   */
+  async pair(hostPort: string, code: string, timeoutMs = 60000): Promise<AdbShellResult> {
+    return this.exec(['pair', hostPort, code], timeoutMs)
+  }
   async connect(hostPort: string, timeoutMs = 30000): Promise<AdbShellResult> {
     return this.exec(['connect', hostPort], timeoutMs)
   }
@@ -596,8 +607,7 @@ export class AdbClient {
   }
 }
 
-function parseState(s: string): DeviceState {
-  switch (s) {
+function parseState(s: string): DeviceState {  switch (s) {
     case 'device':
       return 'device'
     case 'offline':
@@ -610,4 +620,16 @@ function parseState(s: string): DeviceState {
     default:
       return 'unknown'
   }
+}
+
+/**
+ * `adb pair` 是否成功。
+ *
+ * 成功时 stdout 形如 `Successfully paired to 192.168.1.5:37123 [guid=adb-XXXX]`；
+ * 失败时退出码非 0（`Failed to pair: incorrect pairing code` 等），
+ * 但也有退出码 0 却配对失败的老版本，所以两条件都要看。
+ */
+export function pairSucceeded(r: AdbShellResult): boolean {
+  if (r.code !== 0) return false
+  return /Successfully paired/i.test(`${r.stdout}\n${r.stderr}`)
 }

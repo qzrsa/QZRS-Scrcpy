@@ -17,6 +17,7 @@ import {
   IconScript,
   IconSettings,
   IconLayers,
+  IconGamepad,
   IconInfo
 } from './icons'
 import { KEYCODE } from '../keycodes'
@@ -24,12 +25,16 @@ import { KEYCODE } from '../keycodes'
 interface Props {
   session: SessionInfo | null
   groupControl: boolean
+  /** 手柄模拟（UHID）是否开启 */
+  gamepad: boolean
   recording: boolean
   fullscreen: boolean
   infoActive: boolean
   keymapEditing: boolean
   send: (cmd: ControlCommand) => void
   onToggleGroupControl: () => void
+  /** 手柄模拟（UHID）开关 */
+  onToggleGamepad: () => void
   onToggleFullscreen: () => void
   onToggleInfo: () => void
   onScreenshot: () => void
@@ -114,6 +119,15 @@ export function Toolbar(p: Props): JSX.Element {
         onClick={p.onToggleGroupControl}
       >
         <IconLayers width={19} height={19} />
+      </button>
+
+      <button
+        className={`icon-btn ${p.gamepad ? 'start' : ''}`}
+        disabled={disabled}
+        title={p.gamepad ? '手柄模拟已开启（PC 手柄 → 虚拟 Xbox 手柄）' : '手柄模拟：把手柄投给手机'}
+        onClick={p.onToggleGamepad}
+      >
+        <IconGamepad width={19} height={19} />
       </button>
 
       <button

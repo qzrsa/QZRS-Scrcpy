@@ -34,8 +34,11 @@ export interface PythonBridgeHooks {
   sendControl(sessionId: string, cmd: ControlCommand): void
   /** adb screencap（设备原始分辨率 PNG，含多屏告警前缀清洗） */
   screenshot(serial: string): Promise<Buffer>
-  /** 投屏视频流最近一帧（视频分辨率 PNG；由渲染层 MirrorView 提供该会话的帧） */
-  frame(sessionId: string): Promise<{ png: Buffer; width: number; height: number }>
+  /**
+   * 投屏视频流最近一帧（视频分辨率；渲染层 MirrorView 直出，MIME 由实现决定：
+   * canvas 来源是 JPEG（快、体积小）、回退来源是 PNG，因此必须把 mime 一起传出去）。
+   */
+  frame(sessionId: string): Promise<{ data: Buffer; mime: string; width: number; height: number }>
 }
 
 /** 与 ScriptEngine 一致的 swipe MOVE 插值步长（ms/步） */
@@ -156,12 +159,12 @@ export class PythonBridge {
       if (req.method === 'GET' && path === '/api/v1/frame') {
         const f = await this.frame(url.searchParams.get('sessionId'))
         res.writeHead(200, {
-          'Content-Type': 'image/png',
-          'Content-Length': f.png.length,
+          'Content-Type': f.mime || 'image/png',
+          'Content-Length': f.data.length,
           'X-Frame-Width': String(f.width),
           'X-Frame-Height': String(f.height)
         })
-        res.end(f.png)
+        res.end(f.data)
         return
       }
       if (req.method === 'POST') {
@@ -446,7 +449,9 @@ export class PythonBridge {
     return this.hooks.screenshot(s.serial)
   }
 
-  private async frame(sessionIdRaw: string | null): Promise<{ png: Buffer; width: number; height: number }> {
+  private async frame(
+    sessionIdRaw: string | null
+  ): Promise<{ data: Buffer; mime: string; width: number; height: number }> {
     const s = this.resolve(sessionIdRaw)
     try {
       return await this.hooks.frame(s.sessionId)

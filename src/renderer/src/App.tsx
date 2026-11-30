@@ -336,6 +336,35 @@ export default function App(): JSX.Element {
     showToast(next ? '群控已开启（输入将广播到所有会话）' : '群控已关闭', 'success')
   }
 
+  /**
+   * 手柄模拟开关。
+   * 打开后 MirrorView 开始轮询 Web Gamepad API，把手柄状态当虚拟 Xbox 手柄（UHID）投给设备；
+   * 关掉时发送 UHID_DESTROY，设备端那只「假手柄」立刻消失。
+   */
+  const toggleGamepad = (): void => {
+    const next = !settings.gamepadUhid
+    void updateSettings({ ...settings, gamepadUhid: next })
+    showToast(
+      next
+        ? '手柄模拟已开启：连接手柄后即可在手机上使用（游戏里看到的是 Xbox 360 手柄）'
+        : '手柄模拟已关闭',
+      next ? 'success' : 'info'
+    )
+  }
+
+  /** 手柄插拔提示（只在状态真的变化时触发，不会刷屏） */
+  const handleGamepadState = useCallback(
+    (state: { id: string } | null): void => {
+      if (state) {
+        const name = state.id.replace(/\s*\(.*?\)\s*/g, '').trim() || state.id
+        showToast(`已识别手柄：${name}（已同步给设备）`, 'success')
+      } else {
+        showToast('手柄已断开', 'info')
+      }
+    },
+    [showToast]
+  )
+
   // ---- 脚本录制 ----
   const startScriptRecord = useCallback((): void => {
     setRecordLines([])
@@ -396,6 +425,8 @@ export default function App(): JSX.Element {
           keymapEditing={keymapEditing}
           send={send}
           onToggleGroupControl={toggleGroupControl}
+          gamepad={settings.gamepadUhid === true}
+          onToggleGamepad={toggleGamepad}
           onToggleFullscreen={() => setFullscreen((f) => !f)}
           onToggleInfo={toggleInfo}
           onScreenshot={() => void handleScreenshot()}
@@ -429,6 +460,8 @@ export default function App(): JSX.Element {
             onRecordKey={handleRecordLine}
             onEditClose={() => setKeymapEditing(false)}
             onKeymapChange={handleKeymapChange}
+            gamepad={settings.gamepadUhid === true}
+            onGamepadState={handleGamepadState}
           />
           ) : (
             <div className="empty-state">

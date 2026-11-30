@@ -13,6 +13,17 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   const [deep, setDeep] = useState(false)
   const [scanned, setScanned] = useState<LanScanResult | null>(null)
 
+  // ---- 无线调试配对（Android 11+）----
+  // 手机「无线调试 → 使用配对码配对设备」会给出 IP:配对端口 + 6 位配对码；配对只交换密钥，
+  // 之后还得用「无线调试」页上的 IP:连接端口 去 connect —— 两个端口都是随机的不一样。
+  const [pairOpen, setPairOpen] = useState(false)
+  const [pairIp, setPairIp] = useState('')
+  const [pairPort, setPairPort] = useState('')
+  const [pairCode, setPairCode] = useState('')
+  const [linkPort, setLinkPort] = useState('5555')
+  const [pairBusy, setPairBusy] = useState(false)
+  const [pairStatus, setPairStatus] = useState<{ ok: boolean; text: string } | null>(null)
+
   const usbDevices = devices.filter((d) => d.transport !== 'tcpip' && d.state === 'device')
 
   /**
@@ -61,6 +72,68 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
     setSwitching(null)
   }
 
+  /** 展开配对向导时，把已填地址里的 IP 带过去（避免同一个 IP 让用户敲两遍） */
+  const togglePair = (): void => {
+    setPairOpen((open) => {
+      if (!open && !pairIp) {
+        const ip = hostPort.trim().split(':')[0]
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) setPairIp(ip)
+      }
+      return !open
+    })
+    setPairStatus(null)
+  }
+
+  /**
+   * 配对 + 连接：先 `adb pair IP:配对端口 配对码` 交换密钥，成功后再用
+   * IP:连接端口 走常规 adb connect。两步合成一个按钮，用户不用理解"两个端口"。
+   */
+  const pairAndConnect = async (): Promise<void> => {
+    const ip = pairIp.trim()
+    const pp = pairPort.trim()
+    const lp = linkPort.trim() || '5555'
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+      setPairStatus({ ok: false, text: '请先填写手机 IP（无线调试页上显示的那个地址）' })
+      return
+    }
+    if (!/^\d{1,5}$/.test(pp)) {
+      setPairStatus({ ok: false, text: '请填写配对端口（使用配对码配对设备弹窗里 IP 后面的端口）' })
+      return
+    }
+    if (!/^\d{6}$/.test(pairCode.trim())) {
+      setPairStatus({ ok: false, text: '配对码是手机屏幕上的 6 位数字' })
+      return
+    }
+    if (!/^\d{1,5}$/.test(lp)) {
+      setPairStatus({ ok: false, text: '连接端口填错了（通常是 5555，或者无线调试页上的端口）' })
+      return
+    }
+    setPairBusy(true)
+    setPairStatus(null)
+    const target = `${ip}:${lp}`
+    try {
+      const p = await window.api.pairDevice(`${ip}:${pp}`, pairCode.trim())
+      if (!p.ok) {
+        setPairStatus({ ok: false, text: `配对失败：${p.message || '未知原因'}` })
+        return
+      }
+      const c = await window.api.connectDevice(target)
+      if (!c.ok) {
+        setPairStatus({
+          ok: false,
+          text: `配对成功，但连接 ${target} 失败（${c.message || '无响应'}）。连接端口可能不是 ${lp}，去「无线调试」页看当前端口`
+        })
+        return
+      }
+      setHostPort(target)
+      setPairStatus({ ok: true, text: `配对成功，已连接 ${target}` })
+      setPairCode('')
+      void refreshDevices()
+    } finally {
+      setPairBusy(false)
+    }
+  }
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
@@ -71,6 +144,86 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
           </button>
         </div>
         <div className="modal-body">
+          <div className="field">
+            <div className="row between">
+              <label style={{ marginBottom: 0 }}>无线调试配对（首次连接用，Android 11+）</label>
+              <button className="btn btn-ghost btn-sm" onClick={togglePair}>
+                {pairOpen ? '收起' : '展开配对向导'}
+              </button>
+            </div>
+
+            {pairOpen && (
+              <div
+                style={{
+                  marginTop: 8,
+                  paddingTop: 8,
+                  // 底部留白：状态行紧贴下一个 field 的 label 会黏在一起（截图实测）
+                  paddingBottom: 10,
+                  borderTop: '1px solid var(--border)'
+                }}
+              >
+                <div className="hint" style={{ marginBottom: 8 }}>
+                  手机：<b>设置 → 开发者选项 → 无线调试 → 使用配对码配对设备</b>，
+                  弹窗里会给出「IP:端口」和 6 位配对码。配对只需做一次，之后直接点上面的「连接」。
+                </div>
+
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <input
+                    className="text-input"
+                    style={{ width: 150 }}
+                    value={pairIp}
+                    placeholder="手机 IP"
+                    onChange={(e) => setPairIp(e.target.value)}
+                  />
+                  <span className="hint">:</span>
+                  <input
+                    className="text-input"
+                    style={{ width: 78 }}
+                    value={pairPort}
+                    placeholder="配对端口"
+                    title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
+                    onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
+                  />
+                  <input
+                    className="text-input"
+                    style={{ width: 96 }}
+                    value={pairCode}
+                    placeholder="配对码"
+                    maxLength={6}
+                    inputMode="numeric"
+                    onChange={(e) => setPairCode(e.target.value.replace(/[^\d]/g, ''))}
+                    onKeyDown={(e) => e.key === 'Enter' && void pairAndConnect()}
+                  />
+                </div>
+
+                <div className="row" style={{ gap: 6, marginTop: 8 }}>
+                  <span className="hint" style={{ whiteSpace: 'nowrap' }}>
+                    配对后连接端口
+                  </span>
+                  <input
+                    className="text-input"
+                    style={{ width: 78 }}
+                    value={linkPort}
+                    title="「无线调试」页顶上显示的端口（随机）；很多机型 adb tcpip 后固定 5555"
+                    onChange={(e) => setLinkPort(e.target.value.replace(/[^\d]/g, ''))}
+                  />
+                  <button className="btn btn-primary" disabled={pairBusy} onClick={() => void pairAndConnect()}>
+                    <IconWifi width={16} height={16} /> {pairBusy ? '配对中…' : '配对并连接'}
+                  </button>
+                </div>
+
+                {pairStatus && (
+                  <div
+                    className="hint"
+                    style={{ marginTop: 8, color: pairStatus.ok ? 'var(--green)' : 'var(--red, #e74c3c)' }}
+                  >
+                    {pairStatus.text}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <div className="field">
             <label>设备地址（IP:端口）</label>
             <div className="row">

@@ -33,6 +33,9 @@ const api = {
   listDevices: (): Promise<DeviceInfo[]> => ipcRenderer.invoke('devices:list'),
   refreshDevices: (): Promise<DeviceInfo[]> => ipcRenderer.invoke('devices:refresh'),
   connectDevice: (hostPort: string): Promise<OpResult> => ipcRenderer.invoke('device:connect', hostPort),
+  /** Android 11+ 无线调试配对：hostPort = IP:配对端口，code = 手机上的 6 位配对码 */
+  pairDevice: (hostPort: string, code: string): Promise<OpResult> =>
+    ipcRenderer.invoke('device:pair', hostPort, code),
   disconnectDevice: (hostPort: string): Promise<OpResult> => ipcRenderer.invoke('device:disconnect', hostPort),
   /** 从历史设备列表里删除（tcpip 设备会先 adb disconnect，避免轮询立刻写回） */
   forgetDevice: (serial: string): Promise<OpResult> => ipcRenderer.invoke('devices:forget', serial),

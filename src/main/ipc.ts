@@ -3,7 +3,7 @@ import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, basename, dirname } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { AdbClient, deepScanSubnets, fastScanSubnets, normalizeRemotePath, scanLanAdb } from './adb'
+import { AdbClient, deepScanSubnets, fastScanSubnets, normalizeRemotePath, pairSucceeded, scanLanAdb } from './adb'
 import { mergeRanges, parseSubnets, subnetPrefixToRange, type IpRange, type ParsedSubnets } from '@shared/subnet'
 import { mergeDeviceHistory } from './devices'
 import { ScrcpySession } from './session'
@@ -612,10 +612,13 @@ export function registerIpc(store: Store): AppManager {
   // screencap 是设备原始分辨率 —— 下面所有调用方都按 videoSizes 做比例换算，两种来源可互换。
   const FRAME_TTL_MS = 120
   type FrameShot = {
-    png: Buffer
+    /** 编码后的帧数据（canvas 来源是 JPEG，screencap 来源是 PNG，看 mime） */
+    data: Buffer
+    /** 帧的 MIME 类型（image/jpeg = canvas 直出，image/png = adb screencap） */
+    mime: string
     /** BGRA 位图，同帧只解码一次 */
     bmp: Uint8Array | null
-    /** 64×64 灰度指纹（画面变化短路用），同帧只算一次 */
+    /** 96×96 灰度指纹（画面变化短路用），同帧只算一次 */
     fp: Uint8Array | null
     width: number
     height: number
@@ -687,10 +690,15 @@ export function registerIpc(store: Store): AppManager {
     dropFrameMemo(sessionId)
   }
 
-  /** 渲染层 canvas 直出最后一帧；投屏未挂载/窗口不可用时返回 null（不抛错） */
+  /**
+   * 渲染层 canvas 直出最后一帧；投屏未挂载/窗口不可用时返回 null（不抛错）。
+   *
+   * 渲染层用 **JPEG(q=0.85)** 编码：PNG 编码 1920×1080 一帧约 70ms、产出 1.7MB base64，
+   * JPEG 约 25~30ms / 200KB。识别链路只要像素，不要无损，省下来的时间全在识别延迟里。
+   */
   const frameFromCanvas = async (
     sessionId: string
-  ): Promise<{ png: Buffer; width: number; height: number } | null> => {
+  ): Promise<{ data: Buffer; mime: string; width: number; height: number } | null> => {
     const win = getWin()
     if (!win || win.isDestroyed()) return null
     const sid = JSON.stringify(sessionId)
@@ -700,15 +708,20 @@ export function registerIpc(store: Store): AppManager {
           ` ? window.__qzrsFrameProviders[${sid}]()` +
           ` : null`,
         true
-      )) as { width: number; height: number; png: string } | null
-      if (!res || typeof res.png !== 'string' || res.png.length === 0) return null
+      )) as { width: number; height: number; data: string; mime?: string } | null
+      if (!res || typeof res.data !== 'string' || res.data.length === 0) return null
       if (!(res.width > 0) || !(res.height > 0)) return null
       // canvas 在拿到第一帧之前是默认 300x150（或尺寸与视频不一致，如裁切/收到 meta 前），
       // 这种帧不能当画面用 —— 只认与「视频尺寸」一致的帧，其余回退 screencap。
       const vid = videoSizes.get(sessionId)
       if (!vid) return null
       if (Math.abs(vid.width - res.width) > 1 || Math.abs(vid.height - res.height) > 1) return null
-      return { png: Buffer.from(res.png, 'base64'), width: res.width, height: res.height }
+      return {
+        data: Buffer.from(res.data, 'base64'),
+        mime: typeof res.mime === 'string' && res.mime ? res.mime : 'image/jpeg',
+        width: res.width,
+        height: res.height
+      }
     } catch {
       return null
     }
@@ -736,7 +749,8 @@ export function registerIpc(store: Store): AppManager {
       if (img.isEmpty()) return null
       const size = img.getSize()
       return {
-        png: shot,
+        data: shot,
+        mime: 'image/png',
         bmp: new Uint8Array(img.toBitmap()),
         fp: null,
         width: size.width,
@@ -765,7 +779,7 @@ export function registerIpc(store: Store): AppManager {
     if (!f) return null
     if (!f.bmp) {
       const { nativeImage } = await import('electron')
-      const img = nativeImage.createFromBuffer(f.png)
+      const img = nativeImage.createFromBuffer(f.data)
       if (img.isEmpty()) return null
       const size = img.getSize()
       f.bmp = new Uint8Array(img.toBitmap())
@@ -826,7 +840,7 @@ export function registerIpc(store: Store): AppManager {
     if (useCanvas) {
       let bmp = shot.bmp
       if (!bmp) {
-        const img = nativeImage.createFromBuffer(shot.png)
+        const img = nativeImage.createFromBuffer(shot.data)
         if (img.isEmpty()) return { found: false, x: 0, y: 0, score: 0, screenW: 0, screenH: 0 }
         const size = img.getSize()
         bmp = new Uint8Array(img.toBitmap())
@@ -1063,11 +1077,11 @@ export function registerIpc(store: Store): AppManager {
       dropFrameMemo(sessionId)
     },
     screenshot: async (serial) => ensureAdb().screencap(serial),
-    // 取帧：与脚本引擎共用 frameFromCanvas（渲染层 canvas 直出最后一帧）
+    // 取帧：与脚本引擎共用 frameFromCanvas（渲染层 canvas 直出最后一帧，JPEG 编码）
     frame: async (sessionId) => {
       const f = await frameFromCanvas(sessionId)
       if (!f) throw new BridgeHttpError(503, '取帧失败：需要该会话的投屏画面已渲染（MirrorView 已挂载）')
-      return { png: f.png, width: f.width, height: f.height }
+      return { data: f.data, mime: f.mime, width: f.width, height: f.height }
     }
   })
 
@@ -1462,6 +1476,40 @@ export function registerIpc(store: Store): AppManager {
       store.forgetDevice(serial)
       await refreshDevices()
       return { ok: true }
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  /**
+   * 无线调试配对（Android 11+）：`adb pair HOST:PAIRING_PORT 六位配对码`。
+   *
+   * 只负责配对（交换密钥），不负责连接：配对端口和连接端口是两个不同的随机端口，
+   * 由渲染层在配对成功后再拿「无线调试」页上的 IP:端口 调 device:connect。
+   * 失败的典型输出：`Failed to pair: incorrect pairing code` / `failed to connect to ...`。
+   */
+  ipcMain.handle('device:pair', async (_e, hostPort: string, code: string) => {
+    try {
+      const host = (hostPort || '').trim()
+      const pin = (code || '').trim()
+      if (!host) return { ok: false, message: '请填写配对地址（IP:配对端口）' }
+      if (!/^\d{6}$/.test(pin)) return { ok: false, message: '配对码是手机屏幕上的 6 位数字' }
+      const r = await ensureAdb().pair(host, pin)
+      const out = `${r.stdout}\n${r.stderr}`.trim()
+      if (pairSucceeded(r)) return { ok: true, message: host }
+      // adb 的原始报错对用户没意义，翻译成能照着做的提示
+      const low = out.toLowerCase()
+      let hint: string
+      if (/unknown command/.test(low)) {
+        hint = '当前 adb 版本太老，不支持配对（需要 platform-tools 30+）'
+      } else if (/failed to pair|incorrect pairing code|wrong password/.test(low)) {
+        hint = '配对码不对或已失效：手机上的弹窗关掉重新「使用配对码配对设备」，用最新那 6 位'
+      } else if (/couldn't read status message|protocol fault|failed to connect|connection refused|timed out/.test(low)) {
+        hint = `连不上配对端口 ${host}：确认手机与电脑同一网络、弹窗还开着、端口没填成连接端口`
+      } else {
+        hint = out || '配对失败'
+      }
+      return { ok: false, message: hint }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }

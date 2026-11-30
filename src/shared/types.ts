@@ -192,6 +192,15 @@ export type ControlCommand =
   | { type: 'rotateDevice' }
   | { type: 'resetVideo' }
   | { type: 'startApp'; name: string }
+  /**
+   * 注册一个内核级虚拟输入设备（UHID）。`reportDesc` 是 HID 报告描述符原始字节，
+   * `name` 走 u8 长度前缀（最长 255 字节）。同一 id 重复 create 会替换旧设备。
+   */
+  | { type: 'uhidCreate'; id: number; vendorId: number; productId: number; name: string; reportDesc: number[] }
+  /** 向已注册的虚拟设备发一份输入报告（手柄固定 15 字节，见 @shared/uhid） */
+  | { type: 'uhidInput'; id: number; data: number[] }
+  /** 销毁虚拟设备（会话结束/关手柄时必须发，否则设备端会一直挂着一只假手柄） */
+  | { type: 'uhidDestroy'; id: number }
 
 export interface AppSettings {
   adbPath: string
@@ -205,6 +214,14 @@ export interface AppSettings {
   session: SessionOptions
   /** whether to enable group control (broadcast input to all sessions) */
   groupControl: boolean
+  /**
+   * 手柄模拟（UHID）：把 PC 上接着的手柄当作**虚拟 Xbox 手柄**投给手机。
+   *
+   * 走 scrcpy 的 UHID 控制消息，设备端由内核注册一只真手柄（摇杆/扳机是 axis 事件，
+   * 按键注入根本表达不出来）。需要 Android 内核开启 /dev/uhid（主流机型都有）。
+   * 默认关：没插手柄时开着它只是白轮询。
+   */
+  gamepadUhid: boolean
   /** id of the active keymap; null = no keymap active (every key → Android keycode) */
   activeKeymapId: string | null
   /** fullscreen mode: 'overlay' = CSS overlay (sidebar+toolbar hidden, window stays);

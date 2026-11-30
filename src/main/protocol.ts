@@ -19,6 +19,9 @@ enum MsgType {
   SET_CLIPBOARD = 9,
   SET_DISPLAY_POWER = 10,
   ROTATE_DEVICE = 11,
+  UHID_CREATE = 12,
+  UHID_INPUT = 13,
+  UHID_DESTROY = 14,
   OPEN_HARD_KEYBOARD_SETTINGS = 15,
   START_APP = 16,
   RESET_VIDEO = 17,
@@ -124,6 +127,19 @@ export function encodeControlCommand(cmd: ControlCommand): Buffer {
       break
     case 'rotateDevice':
       bytes.push(MsgType.ROTATE_DEVICE)
+      break
+    // UHID：内核级虚拟输入设备。长度前缀容易写错——name 是 u8、reportDesc/data 是 u16
+    // （见 scrcpy ControlMessageReader.parseUhidCreate/parseUhidInput/parseUhidDestroy）。
+    case 'uhidCreate':
+      bytes.push(MsgType.UHID_CREATE, ...u16(cmd.id), ...u16(cmd.vendorId), ...u16(cmd.productId))
+      writeStringTiny(bytes, cmd.name, 255)
+      bytes.push(...u16(cmd.reportDesc.length), ...cmd.reportDesc)
+      break
+    case 'uhidInput':
+      bytes.push(MsgType.UHID_INPUT, ...u16(cmd.id), ...u16(cmd.data.length), ...cmd.data)
+      break
+    case 'uhidDestroy':
+      bytes.push(MsgType.UHID_DESTROY, ...u16(cmd.id))
       break
     case 'resetVideo':
       bytes.push(MsgType.RESET_VIDEO)

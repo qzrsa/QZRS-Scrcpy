@@ -15,6 +15,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   decoderAcceleration: 'auto',
   groupControl: false,
+  gamepadUhid: false,
   activeKeymapId: null,
   fullscreenMode: 'overlay' as const,
   // 按键调试日志（画面叠加最近 6 条按键/触控记录）。原先是工具栏的「D」按钮，

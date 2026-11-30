@@ -218,6 +218,14 @@ export const IconSun = (p: P): JSX.Element => (
     <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
   </svg>
 )
+/** 手柄（虚拟 Xbox 手柄开关用） */
+export const IconGamepad = (p: P): JSX.Element => (
+  <svg {...base(p)}>
+    <path d="M6.5 7h11a4.5 4.5 0 0 1 4.4 5.4l-.9 4.3a2.4 2.4 0 0 1-4.3 1L15 15.5H9l-1.7 2.2a2.4 2.4 0 0 1-4.3-1l-.9-4.3A4.5 4.5 0 0 1 6.5 7z" />
+    <path d="M8 11.5h2.5M9.25 10.25v2.5" />
+    <path d="M15.5 10.8h.01M17.5 12.8h.01" />
+  </svg>
+)
 export const IconMoon = (p: P): JSX.Element => (
   <svg {...base(p)}>
     <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />

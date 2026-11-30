@@ -8,6 +8,22 @@ import { recordGestureLine } from '../recordgesture'
 import { recordKeyLine, stickLine, keyLine } from '../recordkey'
 import type { SessionInfo } from '../store'
 import { KeymapEditor, Crosshair } from './KeymapEditor'
+import {
+  UHID_GAMEPAD_ID,
+  UHID_GAMEPAD_NAME,
+  UHID_GAMEPAD_NEUTRAL_REPORT,
+  UHID_GAMEPAD_PRODUCT_ID,
+  UHID_GAMEPAD_REPORT_DESC,
+  UHID_GAMEPAD_VENDOR_ID,
+  buildGamepadReport,
+  sameReport
+} from '@shared/uhid'
+
+/**
+ * 取帧用的 JPEG 质量。0.85 是画质/速度的分水岭：1920×1080 一帧编码约 18ms、
+ * 体积约 180KB（PNG 是 ~42ms / 1.7MB）；再降到 0.7 只省几毫秒，但小字 OCR 开始糊。
+ */
+const FRAME_JPEG_QUALITY = 0.85
 
 /** 只用来改 metastate 的按键：单独按下不录，折进下一个键的第三个参数 */
 const MODIFIER_CODES = new Set([
@@ -43,6 +59,13 @@ interface Props {
   onRecordGesture?: (codeLine: string) => void
   /** 脚本录制模式：键盘（含按键映射动作）也会转成脚本代码行回传 */
   onRecordKey?: (codeLine: string) => void
+  /**
+   * 手柄模拟（UHID）：true 时轮询 Web Gamepad API，把手柄状态当虚拟 Xbox 手柄投给设备。
+   * 状态变化会经 onGamepadState 回调（手柄插拔提示用）。
+   */
+  gamepad?: boolean
+  /** 手柄插拔变化（null = 当前没有手柄） */
+  onGamepadState?: (state: { id: string } | null) => void
   /**
    * 画面是否随窗口大小自适应缩放（设置项 `mirrorAutoFit`，默认开）。
    * 开启时按「等比缩放 + 完整可见」算出显示尺寸写成显式像素，窗口模式与全屏都生效，
@@ -80,7 +103,9 @@ export function MirrorView({
   onRecordGesture,
   onRecordKey,
   autoFit = true,
-  videoBuffer = 0
+  videoBuffer = 0,
+  gamepad = false,
+  onGamepadState
 }: Props): JSX.Element {
   const wrapRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -245,21 +270,32 @@ export function MirrorView({
       }
     })
 
-    // Python 桥取帧：canvas 始终持有最后一帧（原生解码缓冲尺寸），主进程经
-    // executeJavaScript 调这里的提供器拿 PNG（比 adb screencap 快一个量级）。
+    // Python 桥 / 脚本识别取帧：canvas 始终持有最后一帧（原生解码缓冲尺寸），主进程经
+    // executeJavaScript 调这里的提供器拿帧（比 adb screencap 快一个量级）。
     // 语义注意：这是「投屏视频分辨率」，与 screencap 的设备原始分辨率不同源。
+    //
+    // 用 JPEG(q=0.85) 而不是 PNG：1920×1080 一帧 PNG 约 42ms、1.7MB base64，
+    // JPEG 约 18ms、240KB。下游只做 OCR/模板匹配，不要无损画质。
+    //
+    // ★ 必须用同步的 toDataURL，不能用 toBlob：toBlob 的回调走任务队列，窗口被遮挡/
+    //   最小化时会被 Chromium 节流到 ~1000ms（PNG/JPEG 一样慢，与编码本身无关），
+    //   实测同一帧 toBlob 1038ms vs toDataURL 18ms。挂机脚本常把窗口最小化，这个差别致命。
     if (session) {
       const w = window as unknown as {
-        __qzrsFrameProviders?: Record<string, () => Promise<{ width: number; height: number; png: string }>>
+        __qzrsFrameProviders?: Record<
+          string,
+          () => Promise<{ width: number; height: number; data: string; mime: string }>
+        >
       }
       w.__qzrsFrameProviders ??= {}
       w.__qzrsFrameProviders[session.sessionId] = async () => {
-        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
-        if (!blob) throw new Error('canvas.toBlob 返回空')
-        const buf = new Uint8Array(await blob.arrayBuffer())
-        let bin = ''
-        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000))
-        return { width: canvas.width, height: canvas.height, png: btoa(bin) }
+        // data:image/jpeg;base64,xxxx
+        const url = canvas.toDataURL('image/jpeg', FRAME_JPEG_QUALITY)
+        const comma = url.indexOf(',')
+        if (comma < 0) throw new Error('canvas.toDataURL 返回空')
+        const semi = url.indexOf(';')
+        const mime = semi > 5 ? url.slice(5, semi) : 'image/jpeg'
+        return { width: canvas.width, height: canvas.height, data: url.slice(comma + 1), mime }
       }
     }
 
@@ -282,6 +318,87 @@ export function MirrorView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.sessionId])
+
+  // ---- 手柄模拟（UHID）----
+  // 用 Web Gamepad API 轮询手柄，把手柄状态编码成 15 字节 HID 报告，经 scrcpy 的
+  // UHID_INPUT 发给设备端内核注册的虚拟 Xbox 手柄。设备端看到的是真手柄：
+  // 摇杆是 axis 事件（按键注入做不到）、多按钮同时按、支持游戏内震动识别。
+  //
+  // 只在「状态真的变了」时发控制消息（sameReport），静止时零流量；
+  // 会话结束/关开关时补一条 UHID_DESTROY，否则设备端会一直挂着一只假手柄。
+  useEffect(() => {
+    if (!gamepad || !session) return
+    let raf = 0
+    let created = false
+    let lastReport: number[] | null = null
+    let lastPadId: string | null = null
+
+    const destroy = (): void => {
+      if (!created) return
+      created = false
+      send({ type: 'uhidDestroy', id: UHID_GAMEPAD_ID })
+    }
+
+    const create = (): void => {
+      if (created) return
+      created = true
+      lastReport = null
+      send({
+        type: 'uhidCreate',
+        id: UHID_GAMEPAD_ID,
+        vendorId: UHID_GAMEPAD_VENDOR_ID,
+        productId: UHID_GAMEPAD_PRODUCT_ID,
+        name: UHID_GAMEPAD_NAME,
+        reportDesc: [...UHID_GAMEPAD_REPORT_DESC]
+      })
+    }
+
+    const tick = (): void => {
+      raf = requestAnimationFrame(tick)
+      const list = typeof navigator.getGamepads === 'function' ? navigator.getGamepads() : []
+      let pad: Gamepad | null = null
+      for (const p of list) {
+        if (p && p.connected) {
+          pad = p
+          break
+        }
+      }
+      if (!pad) {
+        destroy()
+        if (lastPadId !== null) {
+          lastPadId = null
+          onGamepadState?.(null)
+        }
+        return
+      }
+      create()
+      if (pad.id !== lastPadId) {
+        lastPadId = pad.id
+        onGamepadState?.({ id: pad.id })
+      }
+      const report = buildGamepadReport(pad)
+      if (sameReport(lastReport, report)) return
+      lastReport = report
+      send({ type: 'uhidInput', id: UHID_GAMEPAD_ID, data: report })
+    }
+
+    // 窗口被隐藏时 requestAnimationFrame 会停摆（不管游戏在不在前台），
+    // 这时若用户还按着某个键，设备端就会卡在那个状态上 —— 立刻补一份中性报告清场。
+    const onVisibility = (): void => {
+      if (document.visibilityState !== 'hidden' || !created) return
+      lastReport = [...UHID_GAMEPAD_NEUTRAL_REPORT]
+      send({ type: 'uhidInput', id: UHID_GAMEPAD_ID, data: [...UHID_GAMEPAD_NEUTRAL_REPORT] })
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
+    raf = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(raf)
+      document.removeEventListener('visibilitychange', onVisibility)
+      destroy()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gamepad, session?.sessionId, send])
 
   const toVideo = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current
