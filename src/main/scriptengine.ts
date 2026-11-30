@@ -59,9 +59,14 @@ export interface ScriptEngineHooks {
   /**
    * ocrText 用：对指定区域（视频坐标，null = 全屏）做 OCR 文字识别。
    * 返回 lines 的 box 是**视频坐标**（引擎已换算好，脚本可直接 tap）。
+   * fresh=true 跳过「画面未变复用上次结果」的短路。
    * null = 会话不存在 / 截屏失败 / 模型未就绪。
    */
-  ocrText(sessionId: string, region: { x: number; y: number; w: number; h: number } | null): Promise<OcrResult | null>
+  ocrText(
+    sessionId: string,
+    region: { x: number; y: number; w: number; h: number } | null,
+    fresh?: boolean
+  ): Promise<OcrResult | null>
 }
 
 /** 常用 Android keycode 名称表（脚本里 key('BACK') 之类用） */
@@ -735,11 +740,17 @@ export class ScriptEngine {
       return m.found ? { found: true, x: m.x, y: m.y } : { found: false, x: -1, y: -1 }
     }
 
-    /** OCR 识别：ocrText(region?) 全屏或指定区域（视频坐标），返回文字与每行位置 */
+    /**
+     * OCR 识别：ocrText(region?, opts?) 全屏或指定区域（视频坐标），返回文字与每行位置。
+     * 默认启用短路：识别区域画面没变时直接复用上次结果（挂机轮询省掉整次推理）；
+     * opts = { fresh: true } 可强制重新识别（例如刚点了一下、要确认界面真的变了）。
+     */
     const ocrTextImpl = async (
-      region?: unknown
+      region?: unknown,
+      opts?: unknown
     ): Promise<{ text: string; lines: { text: string; score: number; x: number; y: number; w: number; h: number }[] }> => {
       checkStop()
+      const fresh = !!(opts && typeof opts === 'object' && (opts as { fresh?: unknown }).fresh === true)
       let reg: { x: number; y: number; w: number; h: number } | null = null
       if (region !== undefined && region !== null) {
         if (typeof region !== 'object') throw new ScriptApiError('ocrText() 参数要 {x,y,w,h} 或不传（全屏）')
@@ -751,7 +762,7 @@ export class ScriptEngine {
           h: Math.max(1, posY(o.h, 'region.h'))
         }
       }
-      const r = await this.hooks.ocrText(st.sessionId, reg)
+      const r = await this.hooks.ocrText(st.sessionId, reg, fresh)
       if (!r) {
         throw new ScriptApiError('OCR 失败（会话断开、截屏失败或模型未就绪）——请到「设置 → OCR 模型」下载模型')
       }
@@ -893,8 +904,11 @@ export class ScriptEngine {
        * 返回 { text, lines: [{ text, score, x, y, w, h }] }（x/y/w/h 是视频坐标，可直接 tap）。
        * ⚠️ 需先在「设置 → OCR 模型」下载模型；一次全屏识别约 1 秒，建议先框小区域再识别。
        */
-      ocrText: (region?: unknown): Promise<{ text: string; lines: { text: string; score: number; x: number; y: number; w: number; h: number }[] }> =>
-        guard(ocrTextImpl(region)),
+      ocrText: (
+        region?: unknown,
+        opts?: unknown
+      ): Promise<{ text: string; lines: { text: string; score: number; x: number; y: number; w: number; h: number }[] }> =>
+        guard(ocrTextImpl(region, opts)),
       /** 输出一行日志到脚本面板。 */
       log: (...args: unknown[]): void => {
         this.emit(st, { state: 'log', line: joinLogArgs(args) })

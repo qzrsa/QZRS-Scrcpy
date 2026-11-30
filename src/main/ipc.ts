@@ -615,6 +615,8 @@ export function registerIpc(store: Store): AppManager {
     png: Buffer
     /** BGRA 位图，同帧只解码一次 */
     bmp: Uint8Array | null
+    /** 64×64 灰度指纹（画面变化短路用），同帧只算一次 */
+    fp: Uint8Array | null
     width: number
     height: number
     at: number
@@ -624,9 +626,65 @@ export function registerIpc(store: Store): AppManager {
   const frameInflight = new Map<string, Promise<FrameShot | null>>()
   const nativeSizes = new Map<string, { width: number; height: number }>()
 
+  // ---- 画面变化短路 ----
+  // 挂机脚本的轮询里绝大多数是「画面根本没变」。给每帧算一个 96×96 灰度指纹，
+  // 与上一次**同一调用点**的指纹比对：没变就复用上次结果，省掉一次 OCR 推理（300~700ms）。
+  // 判定必须保守（宁可不命中，也不能返回过期结果）：最大格差 ≤12 且明显变化格 ≤2 才算未变。
+  // 需要强制重新识别时传 { fresh: true }（脚本 API 支持）。
+  const FP_GRID = 96
+  const FP_MAX_DIFF = 12
+  const FP_CHANGED_DIFF = 6
+  const FP_CHANGED_MAX = 2
+  const frameMemo = new Map<string, { fp: Uint8Array; value: unknown }>()
+
+  const frameFingerprint = (bmp: Uint8Array, w: number, h: number): Uint8Array => {
+    const out = new Uint8Array(FP_GRID * FP_GRID)
+    for (let gy = 0; gy < FP_GRID; gy++) {
+      const y0 = Math.floor((gy * h) / FP_GRID)
+      const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * h) / FP_GRID))
+      const stepY = Math.max(1, Math.floor((y1 - y0) / 4))
+      for (let gx = 0; gx < FP_GRID; gx++) {
+        const x0 = Math.floor((gx * w) / FP_GRID)
+        const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * w) / FP_GRID))
+        const stepX = Math.max(1, Math.floor((x1 - x0) / 4))
+        let sum = 0
+        let n = 0
+        for (let y = y0; y < y1; y += stepY) {
+          for (let x = x0; x < x1; x += stepX) {
+            const i = (y * w + x) * 4
+            sum += (bmp[i] * 11 + bmp[i + 1] * 16 + bmp[i + 2] * 5) >> 5 // BGRA → 亮度
+            n++
+          }
+        }
+        out[gy * FP_GRID + gx] = n ? (sum / n) | 0 : 0
+      }
+    }
+    return out
+  }
+
+  const framesSimilar = (a: Uint8Array, b: Uint8Array): boolean => {
+    if (a.length !== b.length) return false
+    let changed = 0
+    for (let i = 0; i < a.length; i++) {
+      const d = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i]
+      if (d > FP_MAX_DIFF) return false
+      if (d > FP_CHANGED_DIFF) {
+        changed++
+        if (changed > FP_CHANGED_MAX) return false
+      }
+    }
+    return true
+  }
+
+  const dropFrameMemo = (sessionId: string): void => {
+    const prefix = `${sessionId}|`
+    for (const k of frameMemo.keys()) if (k.startsWith(prefix)) frameMemo.delete(k)
+  }
+
   const dropFrameCache = (sessionId: string): void => {
     frameCache.delete(sessionId)
     frameInflight.delete(sessionId)
+    dropFrameMemo(sessionId)
   }
 
   /** 渲染层 canvas 直出最后一帧；投屏未挂载/窗口不可用时返回 null（不抛错） */
@@ -671,7 +729,7 @@ export function registerIpc(store: Store): AppManager {
     if (running) return running
     const task = (async (): Promise<FrameShot | null> => {
       const fast = await frameFromCanvas(sessionId)
-      if (fast) return { ...fast, bmp: null, at: Date.now(), src: 'canvas' }
+      if (fast) return { ...fast, bmp: null, fp: null, at: Date.now(), src: 'canvas' }
       const { nativeImage } = await import('electron')
       const shot = await ensureAdb().screencap(h.serial)
       const img = nativeImage.createFromBuffer(shot)
@@ -680,6 +738,7 @@ export function registerIpc(store: Store): AppManager {
       return {
         png: shot,
         bmp: new Uint8Array(img.toBitmap()),
+        fp: null,
         width: size.width,
         height: size.height,
         at: Date.now(),
@@ -698,21 +757,23 @@ export function registerIpc(store: Store): AppManager {
     return task
   }
 
-  /** 帧 → BGRA 位图（同帧只解码一次；会话不存在/取帧失败返回 null） */
+  /** 帧 → BGRA 位图 + 灰度指纹（同帧只解码/计算一次；会话不存在/取帧失败返回 null） */
   const frameBitmap = async (
     sessionId: string
-  ): Promise<{ bmp: Uint8Array; width: number; height: number } | null> => {
+  ): Promise<{ bmp: Uint8Array; width: number; height: number; fp: Uint8Array } | null> => {
     const f = await captureFrame(sessionId)
     if (!f) return null
-    if (f.bmp) return { bmp: f.bmp, width: f.width, height: f.height }
-    const { nativeImage } = await import('electron')
-    const img = nativeImage.createFromBuffer(f.png)
-    if (img.isEmpty()) return null
-    const size = img.getSize()
-    f.bmp = new Uint8Array(img.toBitmap())
-    f.width = size.width
-    f.height = size.height
-    return { bmp: f.bmp, width: size.width, height: size.height }
+    if (!f.bmp) {
+      const { nativeImage } = await import('electron')
+      const img = nativeImage.createFromBuffer(f.png)
+      if (img.isEmpty()) return null
+      const size = img.getSize()
+      f.bmp = new Uint8Array(img.toBitmap())
+      f.width = size.width
+      f.height = size.height
+    }
+    if (!f.fp) f.fp = frameFingerprint(f.bmp, f.width, f.height)
+    return { bmp: f.bmp, width: f.width, height: f.height, fp: f.fp }
   }
 
   /** 设备原始分辨率（wm size，按 serial 只查一次；查不到不缓存，返回 null） */
@@ -786,6 +847,13 @@ export function registerIpc(store: Store): AppManager {
       screenH = size.height
       scale = 1
     }
+    // 短路：画面与上次同一模板/阈值的匹配输入没实质变化时，直接复用上次结果
+    const fp = frameFingerprint(screenBmp, screenW, screenH)
+    const key = `${sessionId}|tpl|${tplName}|${threshold}`
+    const memo = frameMemo.get(key)
+    if (memo && framesSimilar(memo.fp, fp)) {
+      return memo.value as { found: boolean; x: number; y: number; score: number; screenW: number; screenH: number }
+    }
     if (Math.abs(scale - 1) > 0.01) {
       const t = tplImg.getSize()
       tplImg = tplImg.resize({ width: Math.max(8, Math.round(t.width * scale)), quality: 'good' })
@@ -794,8 +862,11 @@ export function registerIpc(store: Store): AppManager {
     const screen = toGray(bgraToRgba(screenBmp), screenW, screenH)
     const tpl = toGray(bgraToRgba(new Uint8Array(tplImg.toBitmap())), tplSize.width, tplSize.height)
     const m = matchTemplate(screen, tpl, threshold)
-    if (!m) return { found: false, x: 0, y: 0, score: 0, screenW, screenH }
-    return { found: true, x: m.x, y: m.y, score: m.score, screenW, screenH }
+    const out = m
+      ? { found: true, x: m.x, y: m.y, score: m.score, screenW, screenH }
+      : { found: false, x: 0, y: 0, score: 0, screenW, screenH }
+    frameMemo.set(key, { fp, value: out })
+    return out
   }
 
   // 读「视频像素坐标」处的颜色（视频坐标 → 帧坐标换算，帧可能被 maxSize 缩小过）
@@ -855,9 +926,11 @@ export function registerIpc(store: Store): AppManager {
 
   // OCR：取一帧 → 视频坐标 region 换算成帧坐标 → 按需 crop → OcrEngine 推理 → 坐标换算回视频。
   // 会话不存在/取帧失败返回 null（引擎转成「OCR 失败」）；模型未就绪/推理失败抛错（脚本看到具体原因）。
+  // fresh=true 时跳过「画面未变复用上次结果」的短路，强制重新识别。
   const ocrText = async (
     sessionId: string,
-    region: { x: number; y: number; w: number; h: number } | null
+    region: { x: number; y: number; w: number; h: number } | null,
+    fresh = false
   ): Promise<OcrResult | null> => {
     const vid = videoSizes.get(sessionId)
     const cap = await frameBitmap(sessionId)
@@ -887,12 +960,20 @@ export function registerIpc(store: Store): AppManager {
       ox = x0
       oy = y0
     }
+    // 短路：只对「识别区域」算指纹（区域外的动画不该让缓存失效），
+    // 与上次同区域的结果比对，画面没实质变化就直接复用 → 省掉整次推理。
+    const key = `${sessionId}|ocr|${ox},${oy},${bw},${bh}`
+    const fp = frameFingerprint(bgra, bw, bh)
+    if (!fresh) {
+      const memo = frameMemo.get(key)
+      if (memo && framesSimilar(memo.fp, fp)) return memo.value as OcrResult
+    }
     const r = await ocrEngine.recognize(bgra, bw, bh)
     const tx = (px: number): number => Math.round(((ox + px) * vid.width) / cap.width)
     const ty = (py: number): number => Math.round(((oy + py) * vid.height) / cap.height)
     const tw = (pw: number): number => Math.round((pw * vid.width) / cap.width)
     const th = (ph: number): number => Math.round((ph * vid.height) / cap.height)
-    return {
+    const out: OcrResult = {
       text: r.text,
       lines: r.lines.map((l) => ({
         text: l.text,
@@ -900,6 +981,8 @@ export function registerIpc(store: Store): AppManager {
         box: { x: tx(l.box.x), y: ty(l.box.y), w: tw(l.box.w), h: th(l.box.h) }
       }))
     }
+    frameMemo.set(key, { fp, value: out })
+    return out
   }
 
   /** 把脚本运行事件转成一行可读文本（文案与脚本面板日志区一致，方便对着看） */
@@ -922,6 +1005,9 @@ export function registerIpc(store: Store): AppManager {
     sendControl: (sessionId, cmd) => {
       const h = sessions.get(sessionId)
       if (h) h.session.sendControl(cmd)
+      // 注入操作后画面必然要变：立即作废「画面未变」短路缓存，
+      // 保证 tap / swipe / key 之后的第一次识别一定重新推理（拿到操作后的画面）。
+      dropFrameMemo(sessionId)
     },
     getVideoSize: (sessionId) => videoSizes.get(sessionId) ?? null,
     isSessionAlive: (sessionId) => sessions.has(sessionId),
@@ -972,6 +1058,9 @@ export function registerIpc(store: Store): AppManager {
     sendControl: (sessionId, cmd) => {
       const h = sessions.get(sessionId)
       if (h) h.session.sendControl(cmd)
+      // 注入操作后画面必然要变：立即作废「画面未变」短路缓存，
+      // 保证 tap / swipe / key 之后的第一次识别一定重新推理（拿到操作后的画面）。
+      dropFrameMemo(sessionId)
     },
     screenshot: async (serial) => ensureAdb().screencap(serial),
     // 取帧：与脚本引擎共用 frameFromCanvas（渲染层 canvas 直出最后一帧）
@@ -1489,12 +1578,14 @@ export function registerIpc(store: Store): AppManager {
   ipcMain.on('session:control', (_e, sessionId: string, cmd: ControlCommand) => {
     const h = sessions.get(sessionId)
     if (h) h.session.sendControl(cmd)
+    dropFrameMemo(sessionId) // 手动注入同样让「画面未变」短路失效
   })
 
   ipcMain.handle('session:broadcast', (_e, sessionIds: string[], cmd: ControlCommand) => {
     for (const id of sessionIds) {
       const h = sessions.get(id)
       if (h) h.session.sendControl(cmd)
+      dropFrameMemo(id)
     }
   })
 
