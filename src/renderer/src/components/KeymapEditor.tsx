@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import type { KeymapBinding, KeymapConfig, KeymapOverlay, KeymapAction } from '@shared/types'
-import { normalizeKeyCode } from '../keycodes'
+import { normalizeKeyCode, friendlyKeyName } from '../keycodes'
 
 interface Props {
   keymap: KeymapConfig
@@ -414,7 +414,7 @@ export function KeymapEditor({ keymap, containerRef, videoRef, onChange, onClose
                       transform: 'translate(-50%, -50%)'
                     }}
                   >
-                    {b.label || b.key.replace('Key', '').replace('Arrow', '')}
+                    {b.label || friendlyKeyName(b.key)}
                   </div>
                 ))}
                 <button className="keymap-editor-del" onClick={(e) => { e.stopPropagation(); removeBinding(g.bindings[0]!) }}>×</button>
@@ -423,7 +423,7 @@ export function KeymapEditor({ keymap, containerRef, videoRef, onChange, onClose
           }
           // Single binding
           const b = g.bindings[0]!
-          const label = b.label || b.key.replace('Key', '').replace('Arrow', '')
+          const label = b.label || friendlyKeyName(b.key)
           const isRecording = recordingId === bindingKey(b)
           return (
             <div

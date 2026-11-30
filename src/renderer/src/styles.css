@@ -1184,11 +1184,19 @@ body.drawer-resizing {
 
 .binding-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   padding: 6px 0;
   border-top: 1px solid var(--border);
   font-size: 12px;
+}
+
+/* 第一行：键名 + 动作 + 位置 + 标签 + 删除，恒定不溢出 */
+.binding-row .binding-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .binding-row .key-chip {
@@ -1200,6 +1208,53 @@ body.drawer-resizing {
   font-weight: 700;
   min-width: 52px;
   text-align: center;
+  white-space: nowrap;
+}
+
+/* 第二行：动作专属参数，按需换行，永不横向溢出 */
+.binding-row .binding-params {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-left: 60px; /* 与 key-chip 左对齐 */
+  color: var(--text-faint);
+}
+
+/* 字段容器：小标签 + 输入框 */
+.binding-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 隐藏 number 的原生微调箭头：箭头会吃掉 ~16px，导致 0.18 / 300 被截成 "0" / "30(" */
+.binding-field input[type='number']::-webkit-outer-spin-button,
+.binding-field input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.binding-field input[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.binding-field > span {
+  color: var(--text-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.binding-field .param-unit {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.binding-label {
+  flex: 1;
+  min-width: 60px;
+  max-width: 140px;
 }
 
 .binding-row .action-desc {

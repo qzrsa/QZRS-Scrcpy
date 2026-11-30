@@ -3,6 +3,7 @@ import type { KeymapBinding, KeymapConfig, KeymapOverlay } from '@shared/types'
 import { useApp } from '../store'
 import { Drawer } from './Drawer'
 import { IconPlus, IconClose, IconUpload, IconDownload, IconFolder } from './icons'
+import { friendlyKeyName } from '../keycodes'
 
 interface Props {
   onClose: () => void
@@ -37,12 +38,22 @@ const emptyOverlay = (): KeymapOverlay => ({
 })
 
 const actionLabels: Record<KeymapBinding['action'], string> = {
+  tap: '点击',
+  hold: '长按',
+  repeat: '连击',
+  view: '视角',
+  swipe: '滑动',
+  keycode: '按键'
+}
+
+/** 动作的完整说明，放在 select 的 title 里，hover 才显示 */
+const actionHints: Record<KeymapBinding['action'], string> = {
   tap: '点击（按下即松开）',
-  hold: '按住（按下持续触摸）',
-  repeat: '连击（周期重复）',
-  view: '键盘视角（持续滑动）',
-  swipe: '滑动（一次）',
-  keycode: 'Android 按键'
+  hold: '按住（按下持续触摸，松开抬起）',
+  repeat: '连击（按住期间周期重复点击）',
+  view: '键盘视角（按住持续滑动镜头）',
+  swipe: '滑动（一次，从起点到终点）',
+  keycode: 'Android 按键（发送 keycode）'
 }
 
 /**
@@ -192,7 +203,7 @@ export function KeymapPanel({ onClose, onOpenVisualEditor, onToast }: Props): JS
   }
 
   return (
-    <Drawer title="按键映射" wide onClose={onClose}>
+    <Drawer title="按键映射" wide resizableKey="keymap" onClose={onClose}>
       <div className="keymap-list">
         {configs.map((cfg) => (
           <div className={`keymap-card ${activeId === cfg.id ? 'active' : ''}`} key={cfg.id}>
@@ -259,154 +270,170 @@ export function KeymapPanel({ onClose, onOpenVisualEditor, onToast }: Props): JS
 
             {cfg.bindings.map((b, i) => (
               <div className="binding-row" key={i}>
-                <span className="key-chip">{b.key}</span>
-                <select
-                  className="select"
-                  style={{ width: 110 }}
-                  value={b.action}
-                  onChange={(e) => updateBinding(cfg.id, i, { action: e.target.value as KeymapBinding['action'] })}
-                >
-                  {Object.entries(actionLabels).map(([v, l]) => (
-                    <option key={v} value={v}>
-                      {l}
-                    </option>
-                  ))}
-                </select>
+                {/* 第一行：键名 + 动作 + 位置 + 标签 + 删除（恒定，不溢出） */}
+                <div className="binding-main">
+                  <span className="key-chip" title={`${b.key}（event.code）`}>
+                    {friendlyKeyName(b.key)}
+                  </span>
+                  <select
+                    className="select"
+                    style={{ width: 76 }}
+                    value={b.action}
+                    title={actionHints[b.action]}
+                    onChange={(e) => updateBinding(cfg.id, i, { action: e.target.value as KeymapBinding['action'] })}
+                  >
+                    {Object.entries(actionLabels).map(([v, l]) => (
+                      <option key={v} value={v}>
+                        {l}
+                      </option>
+                    ))}
+                  </select>
 
-                {b.action === 'keycode' ? (
+                  {b.action === 'keycode' ? (
+                    <label className="binding-field" title="Android keycode">
+                      <span>键码</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 62 }}
+                        type="number"
+                        value={b.keycode}
+                        placeholder="keycode"
+                        onChange={(e) => updateBinding(cfg.id, i, { keycode: Number(e.target.value) || 0 })}
+                      />
+                    </label>
+                  ) : (
+                    <label className="binding-field" title="位置 x,y（0..1，相对画面）">
+                      <span>位置</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 52 }}
+                        type="number"
+                        step={0.05}
+                        value={b.x}
+                        onChange={(e) => updateBinding(cfg.id, i, { x: Number(e.target.value) || 0 })}
+                        title="x [0..1]"
+                      />
+                      <input
+                        className="text-input"
+                        style={{ width: 52 }}
+                        type="number"
+                        step={0.05}
+                        value={b.y}
+                        onChange={(e) => updateBinding(cfg.id, i, { y: Number(e.target.value) || 0 })}
+                        title="y [0..1]"
+                      />
+                    </label>
+                  )}
+
                   <input
-                    className="text-input"
-                    style={{ width: 90 }}
-                    type="number"
-                    value={b.keycode}
-                    placeholder="keycode"
-                    onChange={(e) => updateBinding(cfg.id, i, { keycode: Number(e.target.value) || 0 })}
+                    className="text-input binding-label"
+                    type="text"
+                    value={b.label}
+                    placeholder="标签"
+                    onChange={(e) => updateBinding(cfg.id, i, { label: e.target.value })}
                   />
-                ) : (
-                  <>
-                    <span style={{ color: 'var(--text-faint)' }}>位置</span>
-                    <input
-                      className="text-input"
-                      style={{ width: 56 }}
-                      type="number"
-                      step={0.05}
-                      value={b.x}
-                      onChange={(e) => updateBinding(cfg.id, i, { x: Number(e.target.value) || 0 })}
-                      title="x [0..1]"
-                    />
-                    <input
-                      className="text-input"
-                      style={{ width: 56 }}
-                      type="number"
-                      step={0.05}
-                      value={b.y}
-                      onChange={(e) => updateBinding(cfg.id, i, { y: Number(e.target.value) || 0 })}
-                      title="y [0..1]"
-                    />
-                    {b.action === 'swipe' && (
-                      <>
-                        <span style={{ color: 'var(--text-faint)' }}>→</span>
-                        <input
-                          className="text-input"
-                          style={{ width: 56 }}
-                          type="number"
-                          step={0.05}
-                          value={b.x2}
-                          onChange={(e) => updateBinding(cfg.id, i, { x2: Number(e.target.value) || 0 })}
-                          title="end x [0..1]"
-                        />
-                        <input
-                          className="text-input"
-                          style={{ width: 56 }}
-                          type="number"
-                          step={0.05}
-                          value={b.y2}
-                          onChange={(e) => updateBinding(cfg.id, i, { y2: Number(e.target.value) || 0 })}
-                          title="end y [0..1]"
-                        />
-                      </>
-                    )}
-                    {b.action === 'tap' && (
-                      <>
-                        <span style={{ color: 'var(--text-faint)' }}>长按ms</span>
-                        <input
-                          className="text-input"
-                          style={{ width: 64 }}
-                          type="number"
-                          step={50}
-                          min={0}
-                          value={b.duration}
-                          onChange={(e) => updateBinding(cfg.id, i, { duration: Number(e.target.value) || 0 })}
-                          title="0=瞬时；>0=按住N毫秒"
-                        />
-                      </>
-                    )}
-                    {b.action === 'swipe' && (
-                      <>
-                        <span style={{ color: 'var(--text-faint)' }}>耗时ms</span>
-                        <input
-                          className="text-input"
-                          style={{ width: 64 }}
-                          type="number"
-                          step={50}
-                          min={20}
-                          value={b.duration}
-                          onChange={(e) => updateBinding(cfg.id, i, { duration: Number(e.target.value) || 200 })}
-                        />
-                      </>
-                    )}
-                    {(b.action === 'repeat' || b.action === 'view') && (
-                      <>
-                        <span style={{ color: 'var(--text-faint)' }}>间隔ms</span>
-                        <input
-                          className="text-input"
-                          style={{ width: 64 }}
-                          type="number"
-                          step={10}
-                          min={16}
-                          value={b.repeatMs}
-                          onChange={(e) => updateBinding(cfg.id, i, { repeatMs: Number(e.target.value) || 100 })}
-                        />
-                      </>
-                    )}
+
+                  <button className="icon-btn" title="删除绑定" onClick={() => removeBinding(cfg.id, i)}>
+                    <IconClose width={14} height={14} />
+                  </button>
+                </div>
+
+                {/* 第二行：动作专属参数（按需换行，永不横向溢出） */}
+                {b.action === 'tap' && (
+                  <div className="binding-params">
+                    <label className="binding-field" title="0=瞬时；>0=按住 N 毫秒">
+                      <span>长按</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 62 }}
+                        type="number"
+                        step={50}
+                        min={0}
+                        value={b.duration}
+                        onChange={(e) => updateBinding(cfg.id, i, { duration: Number(e.target.value) || 0 })}
+                      />
+                      <span className="param-unit">ms</span>
+                    </label>
+                  </div>
+                )}
+                {b.action === 'swipe' && (
+                  <div className="binding-params">
+                    <label className="binding-field" title="终点位置（起点在第一行的「位置」）">
+                      <span>终点</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 52 }}
+                        type="number"
+                        step={0.05}
+                        value={b.x2}
+                        onChange={(e) => updateBinding(cfg.id, i, { x2: Number(e.target.value) || 0 })}
+                        title="end x [0..1]"
+                      />
+                      <input
+                        className="text-input"
+                        style={{ width: 52 }}
+                        type="number"
+                        step={0.05}
+                        value={b.y2}
+                        onChange={(e) => updateBinding(cfg.id, i, { y2: Number(e.target.value) || 0 })}
+                        title="end y [0..1]"
+                      />
+                    </label>
+                    <label className="binding-field" title="滑动耗时">
+                      <span>耗时</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 62 }}
+                        type="number"
+                        step={50}
+                        min={20}
+                        value={b.duration}
+                        onChange={(e) => updateBinding(cfg.id, i, { duration: Number(e.target.value) || 200 })}
+                      />
+                      <span className="param-unit">ms</span>
+                    </label>
+                  </div>
+                )}
+                {(b.action === 'repeat' || b.action === 'view') && (
+                  <div className="binding-params">
+                    <label className="binding-field" title="重复 / 视角 tick 间隔">
+                      <span>间隔</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 62 }}
+                        type="number"
+                        step={10}
+                        min={16}
+                        value={b.repeatMs}
+                        onChange={(e) => updateBinding(cfg.id, i, { repeatMs: Number(e.target.value) || 100 })}
+                      />
+                      <span className="param-unit">ms</span>
+                    </label>
                     {b.action === 'view' && (
-                      <>
-                        <span style={{ color: 'var(--text-faint)' }}>方向 dx/dy</span>
+                      <label className="binding-field" title="每 tick 偏移方向 [-1..1]">
+                        <span>方向</span>
                         <input
                           className="text-input"
-                          style={{ width: 56 }}
+                          style={{ width: 52 }}
                           type="number"
                           step={0.005}
                           value={b.viewDx}
                           onChange={(e) => updateBinding(cfg.id, i, { viewDx: Number(e.target.value) || 0 })}
-                          title="每 tick 水平偏移 [-1..1]"
+                          title="每 tick 水平偏移"
                         />
                         <input
                           className="text-input"
-                          style={{ width: 56 }}
+                          style={{ width: 52 }}
                           type="number"
                           step={0.005}
                           value={b.viewDy}
                           onChange={(e) => updateBinding(cfg.id, i, { viewDy: Number(e.target.value) || 0 })}
-                          title="每 tick 垂直偏移 [-1..1]"
+                          title="每 tick 垂直偏移"
                         />
-                      </>
+                      </label>
                     )}
-                  </>
+                  </div>
                 )}
-
-                <input
-                  className="text-input"
-                  style={{ width: 80 }}
-                  type="text"
-                  value={b.label}
-                  placeholder="标签"
-                  onChange={(e) => updateBinding(cfg.id, i, { label: e.target.value })}
-                />
-
-                <button className="icon-btn" title="删除绑定" onClick={() => removeBinding(cfg.id, i)}>
-                  <IconClose width={14} height={14} />
-                </button>
               </div>
             ))}
 
@@ -416,51 +443,59 @@ export function KeymapPanel({ onClose, onOpenVisualEditor, onToast }: Props): JS
                 <div className="hint" style={{ marginTop: 6 }}>画布 overlay（准星 / 自定义标记）</div>
                 {cfg.overlays.map((o) => (
                   <div className="binding-row" key={o.id}>
-                    <input
-                      className="text-input"
-                      style={{ width: 56 }}
-                      type="text"
-                      value={o.label}
-                      onChange={(e) => updateOverlay(cfg.id, o.id, { label: e.target.value })}
-                    />
-                    <span style={{ color: 'var(--text-faint)' }}>x/y</span>
-                    <input
-                      className="text-input"
-                      style={{ width: 56 }}
-                      type="number"
-                      step={0.05}
-                      value={o.x}
-                      onChange={(e) => updateOverlay(cfg.id, o.id, { x: Number(e.target.value) || 0 })}
-                    />
-                    <input
-                      className="text-input"
-                      style={{ width: 56 }}
-                      type="number"
-                      step={0.05}
-                      value={o.y}
-                      onChange={(e) => updateOverlay(cfg.id, o.id, { y: Number(e.target.value) || 0 })}
-                    />
-                    <span style={{ color: 'var(--text-faint)' }}>半径</span>
-                    <input
-                      className="text-input"
-                      style={{ width: 64 }}
-                      type="number"
-                      step={0.01}
-                      min={0.01}
-                      value={o.radius}
-                      onChange={(e) => updateOverlay(cfg.id, o.id, { radius: Number(e.target.value) || 0.04 })}
-                    />
-                    <input
-                      className="text-input"
-                      style={{ width: 80 }}
-                      type="text"
-                      value={o.color}
-                      onChange={(e) => updateOverlay(cfg.id, o.id, { color: e.target.value })}
-                      title="CSS 颜色，如 rgba(255,255,255,0.25)"
-                    />
-                    <button className="icon-btn" title="删除 overlay" onClick={() => removeOverlay(cfg.id, o.id)}>
-                      <IconClose width={14} height={14} />
-                    </button>
+                    <div className="binding-main">
+                      <input
+                        className="text-input"
+                        style={{ width: 60 }}
+                        type="text"
+                        value={o.label}
+                        placeholder="标记"
+                        onChange={(e) => updateOverlay(cfg.id, o.id, { label: e.target.value })}
+                      />
+                      <label className="binding-field" title="位置 x,y（0..1，相对画面）">
+                        <span>位置</span>
+                        <input
+                          className="text-input"
+                          style={{ width: 52 }}
+                          type="number"
+                          step={0.05}
+                          value={o.x}
+                          onChange={(e) => updateOverlay(cfg.id, o.id, { x: Number(e.target.value) || 0 })}
+                          title="x [0..1]"
+                        />
+                        <input
+                          className="text-input"
+                          style={{ width: 52 }}
+                          type="number"
+                          step={0.05}
+                          value={o.y}
+                          onChange={(e) => updateOverlay(cfg.id, o.id, { y: Number(e.target.value) || 0 })}
+                          title="y [0..1]"
+                        />
+                      </label>
+                      <label className="binding-field" title="标记半径（相对画面短边）">
+                        <span>半径</span>
+                        <input
+                          className="text-input"
+                          style={{ width: 52 }}
+                          type="number"
+                          step={0.01}
+                          min={0.01}
+                          value={o.radius}
+                          onChange={(e) => updateOverlay(cfg.id, o.id, { radius: Number(e.target.value) || 0.04 })}
+                        />
+                      </label>
+                      <input
+                        className="text-input binding-label"
+                        type="text"
+                        value={o.color}
+                        onChange={(e) => updateOverlay(cfg.id, o.id, { color: e.target.value })}
+                        title="CSS 颜色，如 rgba(255,255,255,0.25)"
+                      />
+                      <button className="icon-btn" title="删除 overlay" onClick={() => removeOverlay(cfg.id, o.id)}>
+                        <IconClose width={14} height={14} />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>

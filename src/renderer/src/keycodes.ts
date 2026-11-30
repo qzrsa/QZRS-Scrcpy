@@ -257,3 +257,56 @@ export function normalizeKeyCode(input: string): string {
   if (/^num([0-9])$/i.test(raw)) return `Numpad${raw.slice(3)}`
   return raw
 }
+
+/**
+ * 把 KeyboardEvent.code（KeyW / Space / ControlLeft / ArrowUp …）转成**人类可读**的
+ * 键名（W / 空格 / Ctrl / ↑ …），用于按键映射界面的展示。原始 code 仍是唯一存储值，
+ * 这里只做显示层映射；映射不到时原样返回（例如用户手动输入的未知键名）。
+ */
+export function friendlyKeyName(code: string): string {
+  const c = code || ''
+  // 单字母 / 数字键：KeyW → W，Digit5 → 5
+  if (/^Key[A-Z]$/.test(c)) return c.slice(3)
+  if (/^Digit[0-9]$/.test(c)) return c.slice(5)
+
+  const table: Record<string, string> = {
+    Space: '空格',
+    Enter: '回车',
+    Escape: 'Esc',
+    Backspace: '退格',
+    Tab: 'Tab',
+    CapsLock: '大写',
+    ShiftLeft: '左Shift',
+    ShiftRight: '右Shift',
+    ControlLeft: 'Ctrl',
+    ControlRight: '右Ctrl',
+    AltLeft: 'Alt',
+    AltRight: '右Alt',
+    MetaLeft: 'Win',
+    MetaRight: '右Win',
+    ContextMenu: '菜单',
+    ArrowUp: '↑',
+    ArrowDown: '↓',
+    ArrowLeft: '←',
+    ArrowRight: '→',
+    Insert: 'Insert',
+    Delete: 'Del',
+    Home: 'Home',
+    End: 'End',
+    PageUp: 'PgUp',
+    PageDown: 'PgDn',
+    NumpadEnter: '小键盘回车',
+    MouseLeft: '鼠标左键',
+    MouseRight: '鼠标右键',
+    MouseMiddle: '鼠标中键',
+    MouseBack: '鼠标侧键',
+    MouseForward: '鼠标侧键前'
+  }
+  if (table[c]) return table[c]
+
+  // F1~F24、Numpad0~9 直接去前缀
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(c)) return c
+  if (/^Numpad[0-9]$/.test(c)) return `小键盘${c.slice(6)}`
+
+  return c
+}
