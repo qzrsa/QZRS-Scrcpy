@@ -37,8 +37,36 @@ export interface DeviceHistoryEntry {
   order?: number
 }
 
-export type VideoCodec = 'h264' | 'h265' | 'av1'
+/**
+ * mDNS 发现到的一条 adb 服务。
+ *
+ * Android 11+ 的「无线调试」会通过 mDNS 广播 `_adb-tls-connect._tcp`，
+ * **端口是随机的**（如 38127）——扫 5555 永远扫不到它，历史里也记不住，只有 mDNS 能发现。
+ * 手机停留在「使用配对码配对设备」弹窗时，还会多广播一条 `_adb-tls-pairing._tcp`。
+ */
+export interface MdnsServiceEntry {
+  /** 服务实例名，如 `adb-R3CWA00ZWZE-5AOqMr`（末段是随机后缀，前半是 serial） */
+  name: string
+  /** `_adb-tls-connect._tcp` / `_adb-tls-pairing._tcp` / `_adb._tcp` */
+  service: string
+  host: string
+  port: number
+  /** 无线调试（随机端口，TLS）还是传统 adb tcpip（5555 明文） */
+  kind: 'wireless' | 'legacy'
+}
 
+/** `devices:mdns` 的返回：按用途分好组，渲染层直接用 */
+export interface MdnsDiscoveryResult {
+  /** adb mdns 是否可用（个别 platform-tools 不带 libmdns，或系统禁用了组播） */
+  ok: boolean
+  /** 可直接 connect 的地址（无线调试优先，已按 host:port 去重） */
+  connects: MdnsServiceEntry[]
+  /** 正在等待配对的设备（配对弹窗开着时才有） */
+  pairings: MdnsServiceEntry[]
+  message?: string
+}
+
+export type VideoCodec = 'h264' | 'h265' | 'av1'
 /**
  * 画面旋转角度（下发为 scrcpy `capture_orientation=@N`，服务端锁定采集方向后再编码，
  * 90/270 时编码分辨率会真正宽高对调）。0 = 不锁定，跟随设备当前方向。

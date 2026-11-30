@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import net from 'node:net'
 import os from 'node:os'
-import type { DeviceInfo, DeviceState, AdbShellResult, ListDirResult, RemoteEntry, FileTransferResult } from '@shared/types'
+import type { DeviceInfo, DeviceState, AdbShellResult, ListDirResult, RemoteEntry, FileTransferResult, MdnsServiceEntry } from '@shared/types'
 
 /** shell 单引号转义：把 ' 变成 '\'' ，使任意路径都能安全嵌进单引号里。 */
 function shQuote(s: string): string {
@@ -343,6 +343,14 @@ export class AdbClient {
   async pair(hostPort: string, code: string, timeoutMs = 60000): Promise<AdbShellResult> {
     return this.exec(['pair', hostPort, code], timeoutMs)
   }
+
+  /**
+   * 列出 mDNS 发现到的 adb 服务（Android 11+ 无线调试实例）。
+   * 命令立即返回（不是监听模式）；超时给 8s：mdns 守护进程首次启动要一点时间。
+   */
+  async mdnsServices(timeoutMs = 8000): Promise<AdbShellResult> {
+    return this.exec(['mdns', 'services'], timeoutMs)
+  }
   async connect(hostPort: string, timeoutMs = 30000): Promise<AdbShellResult> {
     return this.exec(['connect', hostPort], timeoutMs)
   }
@@ -632,4 +640,69 @@ function parseState(s: string): DeviceState {  switch (s) {
 export function pairSucceeded(r: AdbShellResult): boolean {
   if (r.code !== 0) return false
   return /Successfully paired/i.test(`${r.stdout}\n${r.stderr}`)
+}
+
+/** adb 的 mDNS 服务名 */
+export const MDNS_WIRELESS = '_adb-tls-connect._tcp'
+export const MDNS_PAIRING = '_adb-tls-pairing._tcp'
+export const MDNS_LEGACY = '_adb._tcp'
+
+/**
+ * 解析 `adb mdns services` 的输出。
+ *
+ * 实际形态（CRLF、tab 分隔三列、首行标题、末尾空行）：
+ * ```
+ * List of discovered mdns services
+ * adb-R3CWA00ZWZE-5AOqMr\t_adb-tls-connect._tcp\t192.168.11.111:38127
+ * adb-R3CWA00ZWZE\t_adb._tcp\t192.168.11.111:5555
+ * ```
+ * 纯函数：不稳定的行一律跳过（宁可少列，不可解析出错地址去 connect）。
+ */
+export function parseMdnsServices(text: string): MdnsServiceEntry[] {
+  const seen = new Set<string>()
+  const out: MdnsServiceEntry[] = []
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || /^List of discovered/i.test(line)) continue
+    const parts = line.split('\t').map((s) => s.trim()).filter(Boolean)
+    if (parts.length < 3) continue
+    const [name, service, addr] = parts
+    const m = /^([0-9]{1,3}(?:\.[0-9]{1,3}){3}):(\d{1,5})$/.exec(addr)
+    if (!m) continue
+    const key = `${m[1]}:${m[2]}:${service}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      name,
+      service,
+      host: m[1],
+      port: Number(m[2]),
+      kind: service === MDNS_WIRELESS ? 'wireless' : 'legacy'
+    })
+  }
+  return out
+}
+
+/** 把解析结果按用途分组（无线调试优先，同 host:port 只留一条） */
+export function groupMdnsServices(list: MdnsServiceEntry[]): {
+  connects: MdnsServiceEntry[]
+  pairings: MdnsServiceEntry[]
+} {
+  const byAddr = new Map<string, MdnsServiceEntry>()
+  const pairings: MdnsServiceEntry[] = []
+  for (const s of list) {
+    if (s.service === MDNS_PAIRING) {
+      if (!pairings.some((p) => p.host === s.host && p.port === s.port)) pairings.push(s)
+      continue
+    }
+    if (s.service !== MDNS_WIRELESS && s.service !== MDNS_LEGACY) continue
+    const key = `${s.host}:${s.port}`
+    const hit = byAddr.get(key)
+    // 同一地址既有无线调试又有传统 tcpip（罕见）时保留无线调试那条
+    if (!hit || (hit.kind === 'legacy' && s.kind === 'wireless')) byAddr.set(key, s)
+  }
+  const connects = [...byAddr.values()].sort(
+    (a, b) => (a.kind === b.kind ? a.host.localeCompare(b.host) : a.kind === 'wireless' ? -1 : 1)
+  )
+  return { connects, pairings }
 }

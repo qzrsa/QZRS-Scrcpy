@@ -3,7 +3,7 @@ import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, basename, dirname } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { AdbClient, deepScanSubnets, fastScanSubnets, normalizeRemotePath, pairSucceeded, physicalSubnets, scanLanAdb } from './adb'
+import { AdbClient, deepScanSubnets, fastScanSubnets, groupMdnsServices, normalizeRemotePath, pairSucceeded, parseMdnsServices, physicalSubnets, scanLanAdb } from './adb'
 import { mergeRanges, parseSubnets, subnetPrefixToRange, type IpRange, type ParsedSubnets } from '@shared/subnet'
 import { mergeDeviceHistory, pickReconnectTargets } from './devices'
 import { ScrcpySession } from './session'
@@ -1520,6 +1520,28 @@ export function registerIpc(store: Store): AppManager {
       return { ok: false, message: hint }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  /**
+   * mDNS 发现当前在广播的 adb 设备（Android 11+ 无线调试）。
+   *
+   * 为什么必须有这条路：无线调试的端口是**随机**的（实测 192.168.11.111:38127），
+   * 扫 5555 扫不到、历史里也记不住，只能靠 mDNS。手机停在配对弹窗时还会多一条
+   * `_adb-tls-pairing._tcp`，正好用来把配对端口自动填进向导。
+   * 失败（老 platform-tools 没有 mdns 子命令 / 系统禁用组播）不抛错，返回 ok=false 让 UI 降级到扫描。
+   */
+  ipcMain.handle('devices:mdns', async () => {
+    try {
+      const r = await ensureAdb().mdnsServices()
+      const text = `${r.stdout}\n${r.stderr}`
+      if (r.code !== 0 || /unknown command|not supported/i.test(text)) {
+        return { ok: false, connects: [], pairings: [], message: (r.stderr || r.stdout).trim() || 'adb 不支持 mdns' }
+      }
+      const { connects, pairings } = groupMdnsServices(parseMdnsServices(r.stdout))
+      return { ok: true, connects, pairings }
+    } catch (err) {
+      return { ok: false, connects: [], pairings: [], message: err instanceof Error ? err.message : String(err) }
     }
   })
 

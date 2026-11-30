@@ -26,7 +26,8 @@ import type {
   AppListResult,
   AppActionResult,
   AppAction,
-  AppIconResult
+  AppIconResult,
+  MdnsDiscoveryResult
 } from '@shared/types'
 
 const api = {
@@ -48,6 +49,12 @@ const api = {
   setTcpip: (serial: string, port: number): Promise<OpResult> => ipcRenderer.invoke('device:tcpip', serial, port),
   scanLanDevices: (port?: number, allSubnets?: boolean): Promise<LanScanResult> =>
     ipcRenderer.invoke('devices:scan', port, allSubnets),
+  /**
+   * mDNS 自动发现无线调试设备（Android 11+）。
+   * 无线调试端口是随机的，端口扫描扫不到；这里直接拿到当前在广播的 `IP:端口`，
+   * 手机停在配对弹窗时还能拿到配对端口。
+   */
+  mdnsDevices: (): Promise<MdnsDiscoveryResult> => ipcRenderer.invoke('devices:mdns'),
 
   startSession: (serial: string, opts: SessionOptions): Promise<{ sessionId: string }> =>
     ipcRenderer.invoke('session:start', serial, opts),
