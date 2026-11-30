@@ -1238,6 +1238,81 @@ body.drawer-resizing {
   white-space: nowrap;
 }
 
+/* ---- 定时启动（左栏只有 190px，所有控件都必须能缩）---- */
+.sched-badge {
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  border-radius: 3px;
+  background: var(--accent-soft);
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--accent);
+}
+
+.sched-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-size: 11px;
+}
+
+.sched-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sched-row input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.sched-label {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.3;
+  color: var(--text-dim);
+}
+
+.sched-box .text-input {
+  height: 22px;
+  padding: 0 5px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sched-select {
+  flex: 1;
+}
+
+.sched-num {
+  width: 42px;
+  flex: 0 0 auto;
+}
+
+.sched-time {
+  flex: 1;
+}
+
+.sched-unit {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+}
+
+.sched-next {
+  line-height: 1.35;
+  color: var(--text-dim);
+}
+
 .script-run-dot {
   width: 7px;
   height: 7px;

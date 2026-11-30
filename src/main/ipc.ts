@@ -10,6 +10,7 @@ import { ScrcpySession } from './session'
 import { Store, debugLogDirCandidates } from './stores'
 import { DebugFileLogger } from './debuglog'
 import { ScriptEngine } from './scriptengine'
+import { ScriptScheduler, parseHHMM } from './scheduler'
 import { PyScriptManager } from './pyscripts'
 import { PythonBridge, BridgeHttpError } from './bridge'
 import { writeBridgeClients } from './bridgeclients'
@@ -19,7 +20,7 @@ import { parseManifestIcon, parseArscIconPaths, parseAdaptiveForeground, chooseI
 import { OcrModelDownloader, type OcrProgress } from './ocrdownload'
 import { ocrStatus as ocrModelsStatus, OCR_MANUAL_URL, resolveOcrModelDir } from './ocrmodels'
 import { OcrEngine, type OcrResult } from './ocr'
-import { bgraToRgba, matchTemplate, toGray } from './templatematch'
+import { bgraToRgba, matchTemplateMany, toGray } from './templatematch'
 import { themeBackground } from './theme'
 import { findAdb, findServer, findScrcpy } from './util'
 import type {
@@ -30,6 +31,7 @@ import type {
   KeymapConfig,
   ScriptInfo,
   ScriptRunEvent,
+  ScriptSchedule,
   FrameEvent,
   StreamMeta,
   SessionStateEvent,
@@ -814,24 +816,22 @@ export function registerIpc(store: Store): AppManager {
     }
   }
 
-  // waitImage 的 findTemplate：取一帧 → 灰度 NCC 匹配 → 返回该帧坐标系下的匹配中心
-  //（帧→视频像素的换算由引擎做，见 scriptengine.waitImage）。
+  // waitImage / findTemplates 的核心：取一帧 → 灰度 NCC 匹配 → 返回该帧坐标系下的匹配中心列表
+  //（帧→视频像素的换算由引擎做，见 scriptengine.waitImage / findTemplates）。
   // 模板按设备原始分辨率截取，canvas 帧被 max_size 等比缩小时按同比例缩模板；
   // 旋转/裁切会让宽高比变化（比例换算不成立）→ 回退 screencap，行为与旧版一致。
-  const findTemplate = async (
-    sessionId: string,
-    tplName: string,
-    threshold: number
-  ): Promise<{ found: boolean; x: number; y: number; score: number; screenW: number; screenH: number } | null> => {
+  type TplHit = { x: number; y: number; score: number }
+  type TplResult = { list: TplHit[]; screenW: number; screenH: number }
+  const matchTemplates = async (sessionId: string, tplName: string, threshold: number, maxResults: number): Promise<TplResult | null> => {
     const { nativeImage } = await import('electron')
     const tplPng = store.readTemplate(tplName)
     if (!tplPng) return null
     let tplImg = nativeImage.createFromBuffer(tplPng)
     if (tplImg.isEmpty()) return null
     const h = sessions.get(sessionId)
-    if (!h) return { found: false, x: 0, y: 0, score: 0, screenW: 0, screenH: 0 }
+    if (!h) return { list: [], screenW: 0, screenH: 0 }
     const shot = await captureFrame(sessionId)
-    if (!shot) return { found: false, x: 0, y: 0, score: 0, screenW: 0, screenH: 0 }
+    if (!shot) return { list: [], screenW: 0, screenH: 0 }
     let useCanvas = shot.src === 'canvas'
     let scale = 1
     if (useCanvas) {
@@ -849,7 +849,7 @@ export function registerIpc(store: Store): AppManager {
       let bmp = shot.bmp
       if (!bmp) {
         const img = nativeImage.createFromBuffer(shot.data)
-        if (img.isEmpty()) return { found: false, x: 0, y: 0, score: 0, screenW: 0, screenH: 0 }
+        if (img.isEmpty()) return { list: [], screenW: 0, screenH: 0 }
         const size = img.getSize()
         bmp = new Uint8Array(img.toBitmap())
         shot.bmp = bmp
@@ -862,19 +862,19 @@ export function registerIpc(store: Store): AppManager {
     } else {
       const raw = await ensureAdb().screencap(h.serial)
       const img = nativeImage.createFromBuffer(raw)
-      if (img.isEmpty()) return { found: false, x: 0, y: 0, score: 0, screenW: 0, screenH: 0 }
+      if (img.isEmpty()) return { list: [], screenW: 0, screenH: 0 }
       const size = img.getSize()
       screenBmp = new Uint8Array(img.toBitmap())
       screenW = size.width
       screenH = size.height
       scale = 1
     }
-    // 短路：画面与上次同一模板/阈值的匹配输入没实质变化时，直接复用上次结果
+    // 短路：画面与上次同一模板/阈值/上限的匹配输入没实质变化时，直接复用上次结果
     const fp = frameFingerprint(screenBmp, screenW, screenH)
-    const key = `${sessionId}|tpl|${tplName}|${threshold}`
+    const key = `${sessionId}|tpl|${tplName}|${threshold}|${maxResults}`
     const memo = frameMemo.get(key)
     if (memo && framesSimilar(memo.fp, fp)) {
-      return memo.value as { found: boolean; x: number; y: number; score: number; screenW: number; screenH: number }
+      return memo.value as TplResult
     }
     if (Math.abs(scale - 1) > 0.01) {
       const t = tplImg.getSize()
@@ -883,12 +883,35 @@ export function registerIpc(store: Store): AppManager {
     const tplSize = tplImg.getSize()
     const screen = toGray(bgraToRgba(screenBmp), screenW, screenH)
     const tpl = toGray(bgraToRgba(new Uint8Array(tplImg.toBitmap())), tplSize.width, tplSize.height)
-    const m = matchTemplate(screen, tpl, threshold)
-    const out = m
-      ? { found: true, x: m.x, y: m.y, score: m.score, screenW, screenH }
-      : { found: false, x: 0, y: 0, score: 0, screenW, screenH }
+    const out: TplResult = { list: matchTemplateMany(screen, tpl, threshold, maxResults), screenW, screenH }
     frameMemo.set(key, { fp, value: out })
     return out
+  }
+
+  // 单个最优（waitImage 用）
+  const findTemplate = async (
+    sessionId: string,
+    tplName: string,
+    threshold: number
+  ): Promise<{ found: boolean; x: number; y: number; score: number; screenW: number; screenH: number } | null> => {
+    const r = await matchTemplates(sessionId, tplName, threshold, 1)
+    if (!r) return null
+    const m = r.list[0]
+    return m
+      ? { found: true, x: m.x, y: m.y, score: m.score, screenW: r.screenW, screenH: r.screenH }
+      : { found: false, x: 0, y: 0, score: 0, screenW: r.screenW, screenH: r.screenH }
+  }
+
+  // 全部命中（findTemplates 用）
+  const findTemplates = async (
+    sessionId: string,
+    tplName: string,
+    threshold: number,
+    maxResults: number
+  ): Promise<{ items: { x: number; y: number; score: number }[]; screenW: number; screenH: number } | null> => {
+    const r = await matchTemplates(sessionId, tplName, threshold, maxResults)
+    if (!r) return null
+    return { items: r.list, screenW: r.screenW, screenH: r.screenH }
   }
 
   // 读「视频像素坐标」处的颜色（视频坐标 → 帧坐标换算，帧可能被 maxSize 缩小过）
@@ -1060,9 +1083,35 @@ export function registerIpc(store: Store): AppManager {
       }
     },
     findTemplate,
+    findTemplates,
     getPixelColor,
     findColor,
     ocrText
+  })
+
+  // ---- 脚本定时启动 ----
+  // 到点只在「正在投屏」的设备上跑；没有会话就跳过并记一行日志（不补跑，
+  // 否则"错过 6 次"会变成一次性连跑 6 遍）。配置存在 settings.scriptSchedules。
+  const scheduler = new ScriptScheduler({
+    getSchedules: () => store.getSettings().scriptSchedules ?? [],
+    activeSerial: () => {
+      const alive = [...sessions.entries()]
+      if (alive.length === 0) return ''
+      // 优先挑真的有画面的（视频流就绪），其次任意一个在线会话
+      const withVideo = alive.filter(([sid]) => videoSizes.has(sid))
+      return (withVideo.length > 0 ? withVideo : alive)[0][1].serial
+    },
+    runScript: (scriptId, serial) => {
+      const script = store.getScripts().find((s) => s.id === scriptId)
+      if (!script) return { ok: false, message: '脚本已被删除' }
+      const hit = [...sessions.entries()].find(([, h]) => h.serial === serial)
+      if (!hit) return { ok: false, message: `设备 ${serial} 不在投屏中` }
+      const [sid, h] = hit
+      const { runId } = scriptEngine.run(script, sid, { loopMs: 0, maxRounds: 0 })
+      rememberRunningScript(scriptId, sid, h.serial, h.opts, 0, 0, script.name)
+      return { ok: true, message: runId }
+    },
+    log: (line) => sysScriptLog(line)
   })
 
   // ---- Python 外挂桥 ----
@@ -1930,6 +1979,8 @@ export function registerIpc(store: Store): AppManager {
     restartDeviceWatcher()
     // Python 桥开关/端口可能变了
     applyBridge()
+    // 定时启动配置也可能被整份覆盖了（设置页/外部编辑）→ 重排
+    scheduler.reload()
   })
   ipcMain.handle('settings:resolvePaths', () => {
     try {
@@ -2085,6 +2136,42 @@ export function registerIpc(store: Store): AppManager {
   })
 
   ipcMain.handle('scripts:running', () => scriptEngine.running())
+
+  // 定时启动：读配置（带主进程算好的下次运行时间，UI 直接展示）
+  ipcMain.handle('scripts:schedules', () => {
+    const scripts = store.getScripts()
+    return scheduler
+      .status()
+      .map((s) => ({ ...s, scriptName: scripts.find((x) => x.id === s.scriptId)?.name || '(脚本已删除)' }))
+  })
+
+  // 存定时启动配置（整份覆盖；校验并夹住越界值，坏数据不进 settings.json）
+  ipcMain.handle('scripts:setSchedules', (_e, list: ScriptSchedule[]) => {
+    try {
+      if (!Array.isArray(list)) return { ok: false, message: '参数不对' }
+      const clean: ScriptSchedule[] = []
+      for (const raw of list) {
+        const id = String(raw?.scriptId ?? '').trim()
+        if (!id || clean.some((x) => x.scriptId === id)) continue
+        const at = String(raw?.at ?? '').trim()
+        clean.push({
+          scriptId: id,
+          enabled: raw?.enabled === true,
+          mode: raw?.mode === 'daily' ? 'daily' : 'interval',
+          everyMinutes: Math.min(1440, Math.max(1, Math.round(Number(raw?.everyMinutes) || 30))),
+          at: parseHHMM(at) !== null ? at : '09:00',
+          serial: String(raw?.serial ?? '').trim()
+        })
+      }
+      store.setSettings({ ...store.getSettings(), scriptSchedules: clean })
+      scheduler.reload()
+      return { ok: true, count: clean.length }
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+  // 启动时就把已启用的定时任务排上（应用重启后从"现在"重新计时不补跑）
+  scheduler.start()
 
   ipcMain.handle('scripts:openDir', () => {
     void shell.openPath(store.getScriptsDir())
@@ -2617,6 +2704,8 @@ export function registerIpc(store: Store): AppManager {
         }
       }
       records.clear()
+      // 关掉定时器，避免退出过程里又触发一次脚本
+      scheduler.stop()
     }
   }
 }

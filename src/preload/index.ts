@@ -7,6 +7,8 @@ import type {
   KeymapConfig,
   ScriptInfo,
   ScriptRunEvent,
+  ScriptSchedule,
+  ScriptScheduleInfo,
   PyScriptFile,
   PyRunEvent,
   FrameEvent,
@@ -209,6 +211,10 @@ const api = {
     ipcRenderer.invoke('scripts:import'),
   runningScripts: (): Promise<Array<{ runId: string; scriptId: string; name: string; sessionId: string }>> =>
     ipcRenderer.invoke('scripts:running'),
+  /** 定时启动配置 + 主进程算好的下次运行时间 */
+  getScriptSchedules: (): Promise<ScriptScheduleInfo[]> => ipcRenderer.invoke('scripts:schedules'),
+  setScriptSchedules: (list: ScriptSchedule[]): Promise<OpResult & { count?: number }> =>
+    ipcRenderer.invoke('scripts:setSchedules', list),
   openScriptsDir: (): Promise<{ ok: boolean; dir?: string }> => ipcRenderer.invoke('scripts:openDir'),
   /** 脚本运行日志目录（logs/scripts），勾选「存盘」后运行日志写到这里 */
   getScriptLogDir: (): Promise<string> => ipcRenderer.invoke('scripts:logDir'),

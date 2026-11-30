@@ -18,7 +18,7 @@
 | 屏幕 | 截屏、录屏（screenrecord）、旋转 |
 | 剪贴板 | 双向同步 / 手动发送粘贴 |
 | 按键映射 | 自定义键盘 → tap/swipe/keycode 映射，可视化录制 |
-| 脚本自动化 | 用 JS 编写 tap/swipe/stick/text/key/wait/setClipboard/waitImage/findColor/getPixelColor/ocrText 动作序列自动执行；支持循环重播（可选跑满 N 轮自动停）、脚本复制/导入/导出、运行日志落盘（`logs/scripts/`）、全局停止热键，以及**会话断线自动重连并重跑**（[脚本编写指南](docs/script-guide.md)）。`ocrText` 用本地 PaddleOCR 模型识别屏幕文字，模型按需下载、**不进安装包**。另有 **Python 脚本桥**：设置里开启后，外部 Python 脚本（仅标准库）可通过本地 HTTP 接口对当前投屏会话发送点按/滑动/按键/文本/截屏指令，并支持**多指并行触摸**（按住开火的同时点跳跃），与 JS 引擎共用同一条 scrcpy 控制链路（仅监听 127.0.0.1 + Token 鉴权，客户端库与示例在 `%APPDATA%\qzrs-scrcpy\data\bridge\`，[Python 桥文档](docs/python-bridge.md)） |
+| 脚本自动化 | 用 JS 编写 tap/swipe/stick/text/key/wait/setClipboard/waitImage/findTemplates/findColor/getPixelColor/ocrText 动作序列自动执行；`findTemplates` 一次列出屏幕上**所有**相同目标（一排按钮/多个血条，按相似度排序并去重）；支持**定时启动**（每隔 N 分钟 / 每天 HH:MM 到点自动跑，跳过与补跑策略明确）、循环重播（可选跑满 N 轮自动停）、脚本复制/导入/导出、运行日志落盘（`logs/scripts/`）、全局停止热键，以及**会话断线自动重连并重跑**（[脚本编写指南](docs/script-guide.md)）。`ocrText` 用本地 PaddleOCR 模型识别屏幕文字，模型按需下载、**不进安装包**。另有 **Python 脚本桥**：设置里开启后，外部 Python 脚本（仅标准库）可通过本地 HTTP 接口对当前投屏会话发送点按/滑动/按键/文本/截屏指令，并支持**多指并行触摸**（按住开火的同时点跳跃），与 JS 引擎共用同一条 scrcpy 控制链路（仅监听 127.0.0.1 + Token 鉴权，客户端库与示例在 `%APPDATA%\qzrs-scrcpy\data\bridge\`，[Python 桥文档](docs/python-bridge.md)） |
 | 工具 | ADB Shell 终端、文件推送/拉取（设备文件管理器里可浏览/上传/下载/**新建文件夹**/**重命名**（行内改，回车即生效）/删除，支持**批量多选**后一次性移动/复制/删除，删除一律二次确认；**按文件名搜索**：输入即时过滤当前目录，回车再含子目录搜（`find`，上限 300 条，结果标出所在目录）；APK 后面带**安装**小按钮，一点装到手机，失败原因翻译成人话（签名冲突/空间不足/架构不匹配…））；**把文件直接拖进投屏画面 = 推到手机的 `/sdcard/Download`**（与官方 scrcpy 的拖放上传一致，支持多文件与文件夹，APK 也走这条路） |
 | 设置 | 分辨率/码率/帧率、编码器、主题、常亮/触摸显示等 |
 

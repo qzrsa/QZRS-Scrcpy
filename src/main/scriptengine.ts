@@ -1,5 +1,5 @@
 import vm from 'node:vm'
-import type { ControlCommand, ScriptInfo, ScriptRunEvent, WaitImageResult } from '@shared/types'
+import type { ControlCommand, FindTemplatesResult, ScriptInfo, ScriptRunEvent, WaitImageResult } from '@shared/types'
 import type { OcrResult } from './ocr'
 
 /**
@@ -41,6 +41,17 @@ export interface ScriptEngineHooks {
     name: string,
     threshold: number
   ): Promise<{ found: boolean; x: number; y: number; score: number; screenW: number; screenH: number } | null>
+  /**
+   * findTemplates 用：同上，但返回**全部**命中点（按分数降序，已做去重）。
+   * 坐标同样是设备截屏坐标系，引擎负责换算到视频坐标。
+   * null = 模板不存在。
+   */
+  findTemplates(
+    sessionId: string,
+    name: string,
+    threshold: number,
+    maxResults: number
+  ): Promise<{ items: { x: number; y: number; score: number }[]; screenW: number; screenH: number } | null>
   /**
    * getPixelColor 用：读「视频像素坐标」处的颜色（ipc 负责截屏 + 坐标换算）。
    * null = 会话不存在 / 截屏失败。
@@ -679,6 +690,38 @@ export class ScriptEngine {
       }
     }
 
+    /**
+     * findTemplates：一次性找出屏幕上**所有**匹配模板的位置（不去轮询）。
+     *
+     * 典型用途：一排关卡按钮、背包格子、多个敌人血条 —— 想知道"有几个、都在哪"。
+     * 返回 { found, count, items: [{ x, y, score }] }，坐标是视频像素（可直接 tap）。
+     * 去重在主进程做（模板短边的一半以内算同一个目标），所以 count 是目标数而不是像素数。
+     */
+    const findTemplatesImpl = async (name: unknown, opts?: unknown): Promise<FindTemplatesResult> => {
+      checkStop()
+      const tplName = String(name ?? '').trim()
+      if (!tplName) throw new ScriptApiError('findTemplates() 需要模板名，如 findTemplates("enemy")')
+      const o = (typeof opts === 'object' && opts !== null ? opts : {}) as {
+        threshold?: unknown
+        max?: unknown
+        fresh?: unknown
+      }
+      const threshold = Math.min(1, Math.max(0.5, Number(o.threshold) || 0.9))
+      const max = Math.min(200, Math.max(1, Number(o.max) || 10))
+      const r = await this.hooks.findTemplates(st.sessionId, tplName, threshold, max)
+      if (r === null) throw new ScriptApiError(`模板 "${tplName}" 不存在——请先在脚本面板「截取模板」里框选保存`)
+      if (!r.screenW || !r.screenH) return { found: false, count: 0, items: [] }
+      const { width, height } = size()
+      const sx = width / r.screenW
+      const sy = height / r.screenH
+      const items = r.items.map((it) => ({
+        x: Math.round(it.x * sx),
+        y: Math.round(it.y * sy),
+        score: it.score
+      }))
+      return { found: items.length > 0, count: items.length, items }
+    }
+
     const joinLogArgs = (args: unknown[]): string =>
       args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a) ?? String(a))).join(' ')
 
@@ -881,6 +924,7 @@ export class ScriptEngine {
        * 可选：waitImage('btn', { timeout: 15000, threshold: 0.85 })
        */
       waitImage: (name: unknown, opts?: unknown): Promise<WaitImageResult> => guard(waitImageImpl(name, opts)),
+      findTemplates: (name: unknown, opts?: unknown): Promise<FindTemplatesResult> => guard(findTemplatesImpl(name, opts)),
       /**
        * 读像素颜色：(x,y) 是视频坐标。
        *   const c = await getPixelColor(540, 1200)   // { r, g, b, hex: '#rrggbb' }

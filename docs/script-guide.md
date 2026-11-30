@@ -234,6 +234,41 @@ await waitImage('start_btn', { timeout: 15000, interval: 500, threshold: 0.85 })
 
 > ⚠️ 模板尽量框**按钮本体**而不是整块屏幕：框越小越准，也别框纯色区域（纯色没法定位）。设备分辨率设置改过之后，旧模板要重新截。
 
+### `findTemplates(name, opts?)` — 一次找出屏幕上**所有**相同目标
+
+`waitImage` 只给你"最像的那一个"。界面上有**多个相同元素**时（一排关卡按钮、背包格子、多个敌人血条、列表里同款图标），用 `findTemplates` 一次拿到全部位置：
+
+```js
+const r = await findTemplates('enemy_icon', { threshold: 0.85, max: 10 })
+log(`屏幕上有 ${r.count} 个`)       // r.count = 目标数（已去重）
+
+// 挨个点过去（items 已按相似度从高到低排好）
+for (const it of r.items) {
+  await tap(it.x, it.y)
+  await wait(300)
+}
+
+// 只关心"有几个" → 直接看 count
+if (r.count === 0) log('一个都没有，换一屏')
+```
+
+参数：
+
+```js
+await findTemplates('item', { threshold: 0.9, max: 10, fresh: false })
+// threshold：相似度阈值（默认 0.9，会夹到 0.5~1）
+// max：最多返回几个目标（默认 10，上限 200）
+// fresh：true = 强制重新截屏（默认用 120ms 内的缓存帧）
+```
+
+- 返回 `{ found, count, items: [{ x, y, score }] }`，坐标是**视频坐标**，可直接 `tap`
+- **`count` 是目标数，不是命中像素数**：两个候选中心距离小于模板短边一半就算同一个目标，所以相邻几个像素不会重复计数
+- 没有命中 → `{ found:false, count:0, items:[] }`（和 `waitImage` 一样**不报错**）
+- 模板名不存在 → 直接报错
+- 多结果比单结果贵（要扫全屏并去重），`max` 给小一点、模板别框太大
+
+> 一个目标都没有时别写死循环重试，配合 `ocrText`/`findColor` 判断当前在哪个界面更稳。
+
 ### `getPixelColor(x, y)` / `findColor(color, opts?)` — 读色 / 找色
 
 找图（waitImage）对**纯色 / 低纹理**区域不灵（血条、纯色按钮、状态灯）。这两个 API 直接比颜色：
@@ -458,6 +493,27 @@ log(`全部结束：成功 ${ok} / 失败 ${bad}`)
 
 ---
 
+## 定时启动（到点自动跑）
+
+脚本面板左列「定时启动」：勾上「启用」，脚本就能在应用开着的时候**自己到点运行**，不用一直盯着。
+
+两种规则：
+
+| 规则 | 说明 |
+|------|------|
+| 每隔 N 分钟 | 从**启用/启动的那一刻**开始计时，N 分钟后跑一次，跑完重新计时（不按整点对齐） |
+| 每天 HH:MM | 按本机时间每天到点跑。今天这个时间已经过了 → 排到明天 |
+
+- **跑在哪台设备上**：默认「当前投屏设备」，也可以钉死某一台（下拉里选「仅 XXX」）。钉死的那台不在线时就跳过。
+- **没设备在投屏**：到点直接跳过并写一行日志（`[定时] 当前没有正在投屏的设备，本次跳过（不补跑）`），不会把积压的任务一次性补跑。
+- **电脑睡眠错过了几次**：只跑一次，不补跑。错过 6 次不会连着跑 6 遍。
+- **「下次」那行**会实时倒数，改设置后立刻重算。
+- 关掉应用定时就停了（没有后台守护进程）；重开应用会按保存的配置重新排。
+
+> 定时跑的是**保存后**的脚本文本，改完记得 `Ctrl+S`。定时启动的日志和手动运行一样进下方日志区。
+
+---
+
 ## 常见坑
 
 | 现象 | 原因与解法 |
@@ -469,6 +525,7 @@ log(`全部结束：成功 ${ok} / 失败 ${bad}`)
 | 脚本跑一半不动了 | 大概率在 `wait` 里，点「停止」即可唤醒 |
 | `waitImage` 总是超时 | 阈值太高或模板框太大/含动态内容。试着降 `threshold` 到 0.8，模板重截一块更小的 |
 | `waitImage` 报「模板不存在」 | 模板没保存成功或名字打错。去脚本面板「截取模板」里确认 |
+| `findTemplates` 明明有一排，`count` 却很小 | 目标挨得太近（中心距 < 模板短边一半会被当成同一个）或 `max` 设小了。框小一点的模板、把 `max` 调大 |
 | 坐标跟着分辨率漂 | 用 `waitImage` 找图代替写死坐标，天然免疫界面偏移 |
 | 想让多台设备一起跑 | 二期功能（群控跑脚本），当前版本一次跑一台 |
 
@@ -495,6 +552,9 @@ key(4)                               // 直接用 Android keycode
 wait(ms)                             // 等待（≤10 分钟）
 const p = await waitImage('图名')     // 截屏找图等到出现（≤120 秒）
                                      // p.found ? tap(p.x, p.y) : 跳过
+const a = await findTemplates('图名') // 一次找出全部相同目标 → { found,count,items }
+                                     // a.items[i] = { x,y,score }（视频坐标，可直接 tap）
+                                     // 可选 { threshold, max, fresh }
 const c = await getPixelColor(x, y)   // 读像素颜色 → { r,g,b,hex }
 const q = await findColor('#ff0000')  // 找色 → { found,x,y }（可选 {tolerance,region}）
 const r = await ocrText()             // 全屏识别文字 → { text, lines }

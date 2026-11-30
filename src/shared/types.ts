@@ -321,6 +321,12 @@ export interface AppSettings {
    * 窗口没焦点也生效——给"脚本停不下来"兜底。
    */
   scriptStopHotkey: string
+  /**
+   * 脚本定时启动配置（每个脚本最多一条）。
+   * 由主进程的 ScriptScheduler 计时，到点用「当前投屏的设备」跑一次；
+   * 没有任何会话在投屏时跳过并记一行日志（不排队补跑）。
+   */
+  scriptSchedules: ScriptSchedule[]
 }
 
 /** 自更新状态（与主进程 update-service 的状态机一一对应） */
@@ -594,6 +600,40 @@ export interface WaitImageResult {
   y: number
   /** 匹配置信度 0..1（越高越像） */
   score?: number
+}
+
+/** `findTemplates()` 的返回：一次性给出屏幕上所有匹配位置（坐标 = 视频像素） */
+export interface FindTemplatesResult {
+  found: boolean
+  /** 命中数（已按模板大小去重，等于 items.length） */
+  count: number
+  items: { x: number; y: number; score: number }[]
+}
+
+/**
+ * 脚本定时启动配置（一条 = 一个脚本）。
+ *
+ * - `interval`：每隔 everyMinutes 分钟跑一次（**从开启/应用启动时开始计时**，不是整点对齐）
+ * - `daily`：每天 at（`HH:MM`，24 小时制）跑一次；今天这个点已过就排到明天
+ *
+ * `serial` 为空 = 用「当前正在投屏的那台设备」；指定了就只在那台上跑（不在线则跳过）。
+ */
+export interface ScriptSchedule {
+  scriptId: string
+  enabled: boolean
+  mode: 'interval' | 'daily'
+  /** mode=interval 时的间隔分钟数（1..1440） */
+  everyMinutes: number
+  /** mode=daily 时的 `HH:MM` */
+  at: string
+  serial: string
+}
+
+/** 定时任务 + 主进程算好的下次运行时间（UI 展示用） */
+export interface ScriptScheduleInfo extends ScriptSchedule {
+  scriptName: string
+  /** epoch ms；null = 已停用或配置不合法 */
+  nextRunAt: number | null
 }
 
 /** 设备存储分区（device:sysinfo 返回的单项） */

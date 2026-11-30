@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
-import type { PyRunEvent, PyScriptFile, ScriptInfo, ScriptRunEvent } from '@shared/types'
+import type { PyRunEvent, PyScriptFile, ScriptInfo, ScriptRunEvent, ScriptSchedule, ScriptScheduleInfo } from '@shared/types'
 import { Drawer } from './Drawer'
 import { IconCamera, IconClose, IconCopy, IconDownload, IconFolder, IconPlay, IconPlus, IconRecord, IconRefresh, IconScript, IconStop, IconTrash, IconUpload } from './icons'
 
@@ -41,6 +41,7 @@ const TEMPLATE = `// 设备 API（坐标 = 视频像素坐标，与调试浮层�
 //   key('BACK') / key(4)            按键（BACK HOME ENTER VOLUME_UP ... 或数字 keycode）
 //   wait(ms)                        等待
 //   waitImage('模板名')              截屏找图，等到出现（先点「截取模板」）
+//   findTemplates('模板名', {max})   一次找出屏幕上所有匹配 → { found, count, items:[{x,y,score}] }
 //   getPixelColor(x, y)             读像素颜色 → { r, g, b, hex }
 //   findColor('#ff0000', {tolerance, region})  找色 → { found, x, y }
 //   log('...') / console.log('...') 输出日志
@@ -60,7 +61,7 @@ const EDITOR_LINE_H = 19
 
 // ---- 语法高亮（轻量 tokenizer：注释 / 字符串 / 关键字 / 数字 / API 名）----
 const TOKEN_RE =
-  /(\/\/[^\n]*)|(\/\*[\s\S]*?\*\/)|('(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)|\b(await|async|const|let|var|function|return|if|else|for|while|do|break|continue|new|true|false|null|undefined|try|catch|finally|throw|typeof|of|in|switch|case|default)\b|\b(\d+(?:\.\d+)?)\b|\b(tap|swipe|stick|text|setClipboard|key|wait|waitImage|getPixelColor|findColor|touchDown|touchMove|touchUp|log|console)\b/g
+  /(\/\/[^\n]*)|(\/\*[\s\S]*?\*\/)|('(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)|\b(await|async|const|let|var|function|return|if|else|for|while|do|break|continue|new|true|false|null|undefined|try|catch|finally|throw|typeof|of|in|switch|case|default)\b|\b(\d+(?:\.\d+)?)\b|\b(tap|swipe|stick|text|setClipboard|key|wait|waitImage|findTemplates|getPixelColor|findColor|ocrText|touchDown|touchMove|touchUp|log|console)\b/g
 
 const escapeHtml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -98,6 +99,10 @@ export function ScriptPanel({ sessionId, sessionLabel, serial, onClose, onToast,
   const [dirty, setDirty] = useState(false)
   const [lines, setLines] = useState<LogLine[]>([])
   const [templates, setTemplates] = useState<TplItem[]>([])
+  // ---- 定时启动（存 settings.json；主进程 ScriptScheduler 计时）----
+  const [schedules, setSchedules] = useState<ScriptScheduleInfo[]>([])
+  /** 每秒再渲染一次，只为让"下次还有几秒"这个数字会走 */
+  const [, setSchedTick] = useState(0)
   // ---- 日志落盘 + 全局停止热键（存 settings.json，跨会话持久化）----
   const [logToFile, setLogToFile] = useState(false)
   const [stopHotkey, setStopHotkey] = useState('')
@@ -177,11 +182,18 @@ export function ScriptPanel({ sessionId, sessionLabel, serial, onClose, onToast,
     })
     void window.api.listTemplates().then(setTemplates)
     void refreshPyScripts()
+    void window.api.getScriptSchedules().then(setSchedules)
     void window.api.getSettings().then((s) => {
       setPythonPath(s.pythonPath || '')
       setLogToFile(s.scriptLogToFile === true)
       setStopHotkey(s.scriptStopHotkey || '')
     })
+  }, [])
+
+  // 定时任务有"下次还有多久"这种随秒变化的显示，1s 一次重渲染就够（不碰主进程）
+  useEffect(() => {
+    const t = window.setInterval(() => setSchedTick((n) => n + 1), 1000)
+    return () => window.clearInterval(t)
   }, [])
 
   // 录制生成的代码回填：追加到当前编辑器内容后
@@ -479,6 +491,52 @@ export function ScriptPanel({ sessionId, sessionLabel, serial, onClose, onToast,
     onToast(`模板「${tplName}」已删除`, 'success')
   }
 
+  // ---- 定时启动：一个脚本一条配置，整份覆盖保存（主进程负责计时）----
+  const curSched = selectedId ? schedules.find((s) => s.scriptId === selectedId) : undefined
+  const schedMode = curSched?.mode ?? 'interval'
+
+  const patchSched = async (patch: Partial<ScriptSchedule>): Promise<void> => {
+    if (!selectedId) return
+    const base: ScriptSchedule = {
+      scriptId: selectedId,
+      enabled: false,
+      mode: 'interval',
+      everyMinutes: 30,
+      at: '09:00',
+      serial: '',
+      ...curSched,
+      ...patch
+    }
+    const next = schedules.filter((s) => s.scriptId !== selectedId).map((s) => ({
+      scriptId: s.scriptId,
+      enabled: s.enabled,
+      mode: s.mode,
+      everyMinutes: s.everyMinutes,
+      at: s.at,
+      serial: s.serial
+    }))
+    next.push(base)
+    const r = await window.api.setScriptSchedules(next)
+    if (!r.ok) {
+      onToast(r.message || '保存定时配置失败', 'error')
+      return
+    }
+    setSchedules(await window.api.getScriptSchedules())
+  }
+
+  /** 到点时间的可读文案 + 倒计时 */
+  const fmtNext = (ms: number | null): string => {
+    if (!ms) return '未排程'
+    const d = new Date(ms)
+    const p = (x: number): string => String(x).padStart(2, '0')
+    const left = Math.max(0, Math.round((ms - Date.now()) / 1000))
+    const h = Math.floor(left / 3600)
+    const mn = Math.floor((left % 3600) / 60)
+    const s = left % 60
+    const cd = h > 0 ? `${h}时${mn}分后` : mn > 0 ? `${mn}分${s}秒后` : `${s}秒后`
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}（${cd}）`
+  }
+
   // ---- 日志区高度拖拽 ----
   const [logH, setLogH] = useState(160)
   const logDragRef = useRef<{ y: number; h: number } | null>(null)
@@ -609,6 +667,71 @@ export function ScriptPanel({ sessionId, sessionLabel, serial, onClose, onToast,
           <button className="btn btn-ghost btn-sm" style={{ marginTop: 8 }} onClick={() => void window.api.openScriptsDir()}>
             打开脚本目录
           </button>
+
+          {/* 定时启动：只对「选中的脚本」生效；真正计时在主进程，关掉面板也照跑 */}
+          <div className="script-list-head" style={{ marginTop: 10 }}>
+            <span>定时启动</span>
+            {curSched?.nextRunAt ? <span className="sched-badge">已排程</span> : null}
+          </div>
+          <div className="sched-box">
+            {!selectedId ? (
+              <div className="hint">先选一个脚本</div>
+            ) : (
+              <>
+                <label className="sched-row">
+                  <input
+                    type="checkbox"
+                    checked={curSched?.enabled === true}
+                    onChange={(e) => void patchSched({ enabled: e.target.checked })}
+                  />
+                  <span className="sched-label">启用（应用开着就按下面规则自动跑）</span>
+                </label>
+                <div className="sched-row">
+                  <select
+                    className="text-input sched-select"
+                    value={schedMode}
+                    onChange={(e) => void patchSched({ mode: e.target.value === 'daily' ? 'daily' : 'interval' })}
+                  >
+                    <option value="interval">每隔</option>
+                    <option value="daily">每天</option>
+                  </select>
+                  {schedMode === 'interval' ? (
+                    <>
+                      <input
+                        className="text-input sched-num"
+                        type="number"
+                        min={1}
+                        max={1440}
+                        value={String(curSched?.everyMinutes ?? 30)}
+                        onChange={(e) => void patchSched({ everyMinutes: Math.max(1, Math.min(1440, Math.round(Number(e.target.value) || 30))) })}
+                      />
+                      <span className="sched-unit">分钟</span>
+                    </>
+                  ) : (
+                    <input
+                      className="text-input sched-time"
+                      type="time"
+                      value={curSched?.at ?? '09:00'}
+                      onChange={(e) => void patchSched({ at: e.target.value || '09:00' })}
+                    />
+                  )}
+                </div>
+                <div className="sched-row">
+                  <select
+                    className="text-input sched-select"
+                    value={curSched?.serial ?? ''}
+                    onChange={(e) => void patchSched({ serial: e.target.value })}
+                    title="不指定时用当前正在投屏的那台设备"
+                  >
+                    <option value="">当前投屏设备</option>
+                    {serial && <option value={serial}>仅 {sessionLabel || serial}</option>}
+                  </select>
+                </div>
+                <div className="hint sched-next">下次：{fmtNext(curSched?.nextRunAt ?? null)}</div>
+                <div className="hint">没设备在投屏时到点会跳过并记一行日志（不补跑）。</div>
+              </>
+            )}
+          </div>
 
           <div className="script-list-head" style={{ marginTop: 10 }}>
             <span>模板（{templates.length}）</span>

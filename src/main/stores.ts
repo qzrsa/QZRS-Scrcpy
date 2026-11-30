@@ -44,6 +44,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   scriptLogToFile: false,
   // 全局「停止全部脚本」热键（Electron accelerator）；空串 = 不注册
   scriptStopHotkey: '',
+  // 定时启动默认空：这是"让脚本自己跑"的能力，不该默认替用户排程
+  scriptSchedules: [],
   session: {
     bitRate: 8000000,
     maxFps: 0,
