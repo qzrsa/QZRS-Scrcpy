@@ -256,6 +256,19 @@ export const IconFile = (p: P): JSX.Element => (
     <path d="M14 2v6h6" />
   </svg>
 )
+export const IconPencil = (p: P): JSX.Element => (
+  <svg {...base(p)}>
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z" />
+  </svg>
+)
+export const IconFolderPlus = (p: P): JSX.Element => (
+  <svg {...base(p)}>
+    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    <path d="M12 11v6" />
+    <path d="M9 14h6" />
+  </svg>
+)
 export const IconCopy = (p: P): JSX.Element => (
   <svg {...base(p)}>
     <rect x="9" y="9" width="12" height="12" rx="2" />

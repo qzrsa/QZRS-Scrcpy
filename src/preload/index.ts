@@ -17,6 +17,7 @@ import type {
   OpResult,
   ListDirResult,
   FileTransferResult,
+  RemoteSearchResult,
   LanScanResult,
   UpdateSnapshot,
   AudioMeta,
@@ -116,6 +117,18 @@ const api = {
   /** 删除设备端文件或目录（目录递归删除；受保护路径由主进程拒绝） */
   deleteRemote: (serial: string, remotePath: string): Promise<OpResult> =>
     ipcRenderer.invoke('device:delete', serial, remotePath),
+  /** 新建文件夹（父目录不存在会一并创建） */
+  mkdirRemote: (serial: string, remotePath: string): Promise<OpResult> =>
+    ipcRenderer.invoke('device:mkdir', serial, remotePath),
+  /** 同目录内重命名（只改名字，不跨目录） */
+  renameRemote: (serial: string, remotePath: string, newName: string): Promise<OpResult> =>
+    ipcRenderer.invoke('device:rename', serial, remotePath, newName),
+  /** 在当前目录下含子目录按文件名搜索（不区分大小写，上限 300 条） */
+  searchRemote: (serial: string, remotePath: string, query: string): Promise<RemoteSearchResult> =>
+    ipcRenderer.invoke('device:search', serial, remotePath, query),
+  /** 安装手机上的 APK（pm install -r，版本降级时自动 -d 重试） */
+  installApk: (serial: string, remotePath: string): Promise<OpResult> =>
+    ipcRenderer.invoke('device:installApk', serial, remotePath),
   /** 批量移动 / 复制到目标目录（overwrite=false 时同名会进 conflicts，由 UI 二次确认） */
   transferFiles: (
     serial: string,

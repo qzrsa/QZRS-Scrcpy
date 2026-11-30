@@ -2417,6 +2417,64 @@ export function registerIpc(store: Store): AppManager {
     }
   })
 
+  // 新建目录：父目录不存在会一并创建；已存在单独说明（不然用户会以为自己点错了）
+  ipcMain.handle('device:mkdir', async (_e, serial: string, remotePath: string) => {
+    try {
+      const a = ensureAdb()
+      const p = normalizeRemotePath(remotePath)
+      const r = await a.makeDir(serial, p)
+      if (r.code === 0) return { ok: true, message: p }
+      if (r.code === 3) return { ok: false, message: `已有同名文件或文件夹：${p}` }
+      if (r.code === 5) return { ok: false, message: `创建失败：这个位置不可写（${p}）` }
+      return { ok: false, message: (r.stderr || r.stdout).trim() || `创建失败（exit ${r.code}）` }
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // 重命名：只改名字（同目录），跨目录请用 device:transfer 的 move
+  ipcMain.handle('device:rename', async (_e, serial: string, remotePath: string, newName: string) => {
+    try {
+      const a = ensureAdb()
+      const r = await a.renamePath(serial, remotePath, newName)
+      if (r.code === 0) return { ok: true, message: normalizeRemotePath(remotePath) }
+      if (r.code === 3) return { ok: false, message: `这个名字已经存在：${(newName || '').trim()}` }
+      if (r.code === 4) return { ok: false, message: '原文件已不存在（可能被别的程序改过）' }
+      if (r.code === -1) return { ok: false, message: (r.stderr || '').trim() || '名字不合法' }
+      return { ok: false, message: (r.stderr || r.stdout).trim() || `重命名失败（exit ${r.code}）` }
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // 含子目录搜索（上限 300 条，truncated 标记是否被截断）
+  ipcMain.handle('device:search', async (_e, serial: string, remotePath: string, query: string) => {
+    try {
+      const a = ensureAdb()
+      return await a.searchPaths(serial, remotePath, query)
+    } catch (err) {
+      const p = normalizeRemotePath(remotePath)
+      return {
+        ok: false,
+        path: p,
+        query: query || '',
+        entries: [],
+        truncated: false,
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  })
+
+  // 安装手机上的 APK（pm install -r；版本降级时自动带 -d 重试）
+  ipcMain.handle('device:installApk', async (_e, serial: string, remotePath: string) => {
+    try {
+      const a = ensureAdb()
+      return await a.installApk(serial, remotePath)
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
   // 移动 / 复制（批量）：返回逐条结果，UI 负责二次确认覆盖
   ipcMain.handle(
     'device:transfer',

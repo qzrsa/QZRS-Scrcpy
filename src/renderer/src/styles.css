@@ -2400,11 +2400,11 @@ body.drawer-resizing {
   color: var(--text-faint);
 }
 
-/* 操作列宽必须容得下 4 个按钮：4×28 + 3×gap2 = 118，取 120（列宽固定，
+/* 操作列宽必须容得下 5 个按钮：5×28 + 4×gap2 = 148，取 150（列宽固定，
    各行的 grid 是独立容器，用 max-content 会导致行与表头列宽不一致） */
 .fm-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 122px 120px;
+  grid-template-columns: minmax(0, 1fr) 78px 122px 150px;
   gap: 8px;
   align-items: center;
 }
@@ -2475,6 +2475,52 @@ body.drawer-resizing {
   border-radius: 3px;
   font-size: 10px;
   color: var(--text-faint);
+}
+
+/* 名称格：名字按钮 + 可能出现的「安装」小按钮。这一层只是 flex 容器，
+   不再额外占列 —— 安装按钮放进来是为了不撑宽操作列（列宽是写死的） */
+.fm-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fm-name-wrap .fm-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.fm-rel {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.fm-install {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  height: 17px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.fm-install:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.fm-install:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .fm-size {
@@ -2555,9 +2601,77 @@ body.drawer-resizing {
   color: var(--text-dim);
 }
 
+/* ---- 新建文件夹 / 搜索 / 重命名：三处共用一个输入框样式 ---- */
+.fm-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.fm-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* 行内重命名：输入框要正好顶替名称列（不要再套一层 flex 子项） */
+.fm-rename {
+  width: 100%;
+  height: 22px;
+  font-size: 12px;
+}
+
+.fm-newdir,
+.fm-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+}
+
+.fm-newdir > svg,
+.fm-search > svg {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+}
+
+.fm-deepbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.fm-deepbar span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-deepbar b {
+  color: var(--text);
+  word-break: break-all;
+}
+
 /* ---- 批量模式：行首多出勾选列（表头与行必须同步加列，否则整行错位）---- */
 .fm-grid.selecting {
-  grid-template-columns: 16px minmax(0, 1fr) 78px 122px 120px;
+  grid-template-columns: 16px minmax(0, 1fr) 78px 122px 150px;
 }
 
 .fm-check {

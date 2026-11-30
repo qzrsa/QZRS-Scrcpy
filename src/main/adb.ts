@@ -1,7 +1,16 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import net from 'node:net'
 import os from 'node:os'
-import type { DeviceInfo, DeviceState, AdbShellResult, ListDirResult, RemoteEntry, FileTransferResult, MdnsServiceEntry } from '@shared/types'
+import type {
+  DeviceInfo,
+  DeviceState,
+  AdbShellResult,
+  ListDirResult,
+  RemoteEntry,
+  RemoteSearchResult,
+  FileTransferResult,
+  MdnsServiceEntry
+} from '@shared/types'
 
 /** shell 单引号转义：把 ' 变成 '\'' ，使任意路径都能安全嵌进单引号里。 */
 function shQuote(s: string): string {
@@ -23,6 +32,76 @@ export function remoteParent(p: string): string | null {
   if (!p || p === '/') return null
   const i = p.lastIndexOf('/')
   return i <= 0 ? '/' : p.slice(0, i)
+}
+
+/** 拼接设备端路径（避免出现 `//`，根目录单独处理）。 */
+export function joinRemote(dir: string, name: string): string {
+  return dir === '/' ? `/${name}` : `${dir}/${name}`
+}
+
+/** 取设备端路径的文件名部分（不用 node:path —— 那是 Windows 反斜杠语义）。 */
+export function remoteBase(p: string): string {
+  const parts = p.split('/').filter(Boolean)
+  return parts.length > 0 ? parts[parts.length - 1] : p
+}
+
+/**
+ * 把 `pm install` 的 `INSTALL_FAILED_xxx` 翻译成用户能懂的一句话。
+ * 匹配不到就返回空串，交给调用方原样显示输出。
+ */
+export function pmInstallHint(output: string): string {
+  const table: [RegExp, string][] = [
+    [/INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match|INSTALL_FAILED_SHARED_USER_INCOMPATIBLE/i,
+      '签名不一致：手机上已装了同包名但不同签名的版本，得先卸载它（卸载会清数据）'],
+    [/INSTALL_FAILED_VERSION_DOWNGRADE/i, '手机上是更高版本，且当前系统不允许降级'],
+    [/INSTALL_FAILED_INSUFFICIENT_STORAGE/i, '手机存储空间不足，清一点再装'],
+    [/INSTALL_FAILED_INVALID_APK|INSTALL_PARSE_FAILED/i, 'APK 文件损坏或不是有效的安装包（可能传输时被截断）'],
+    [/INSTALL_FAILED_USER_RESTRICTED/i, '系统限制了安装：需要在手机上允许「通过 USB 安装应用」，或先关掉纯净模式/应用锁'],
+    [/INSTALL_FAILED_OLDER_SDK|INSTALL_FAILED_DEPRECATED_SDK_VERSION/i, 'APK 要求的 Android 版本与这台手机不符'],
+    [/INSTALL_FAILED_NO_MATCHING_ABIS/i, 'APK 不含这台手机的 CPU 架构（如手机是 arm64、APK 只有 x86）'],
+    [/INSTALL_FAILED_ALREADY_EXISTS/i, '已经装过这个应用，勾上覆盖（-r）再试'],
+    [/INSTALL_FAILED_TEST_ONLY/i, '这是 Android Studio 的 testOnly 调试包，普通方式装不上'],
+    [/INSTALL_FAILED_ABORTED|user rejected/i, '手机上取消了安装（有的 ROM 会弹窗二次确认）'],
+    [/no access to read file context|Consider using a file under \/data\/local\/tmp/i,
+      '系统不让 pm 直接读 /sdcard（Android 11+ 的限制），请改用流式安装',
+    ],
+    [/INSTALL_FAILED_VERIFICATION_FAILURE/i, '安装校验失败：关掉手机上的「应用安装校验」再试'],
+    [/Error: Unable to open file|No such file/i, '手机上找不到这个 APK 文件（可能已被删除或移动）']
+  ]
+  for (const [re, text] of table) if (re.test(output)) return text
+  return ''
+}
+
+/**
+ * 解析一行 `stat -c '%A|%s|%Y|%F|%n'` 输出。
+ *
+ * 文件名放在最后一列并按残余段拼回，所以空格、括号、中文都不会解析错；
+ * 只有 `|` 和换行出现在文件名里才会出问题（实测极罕见）。
+ */
+function parseStatLine(line: string): {
+  name: string
+  mode: string
+  size: number | null
+  mtime: number | null
+  kind: RemoteEntry['kind']
+} | null {
+  const parts = line.split('|')
+  if (parts.length < 5) return null
+  const [mode, sizeStr, mtimeStr, typeStr] = parts
+  const name = parts.slice(4).join('|')
+  if (!name || name === '.' || name === '..') return null
+
+  const isDir = mode.startsWith('d') || typeStr === 'directory'
+  const isLink = mode.startsWith('l') || typeStr === 'symbolic link'
+  const size = Number(sizeStr)
+  const mtime = Number(mtimeStr)
+  return {
+    name,
+    mode,
+    kind: isDir ? 'dir' : isLink ? 'link' : typeStr === 'regular file' ? 'file' : 'other',
+    size: isDir || !Number.isFinite(size) ? null : size,
+    mtime: Number.isFinite(mtime) && mtime > 0 ? mtime * 1000 : null
+  }
 }
 
 /**
@@ -398,24 +477,9 @@ export class AdbClient {
     const entries: RemoteEntry[] = []
     for (const line of r.stdout.split(/\r?\n/)) {
       if (!line) continue
-      const parts = line.split('|')
-      if (parts.length < 5) continue
-      const [mode, sizeStr, mtimeStr, typeStr] = parts
-      const name = parts.slice(4).join('|')
-      if (!name || name === '.' || name === '..') continue
-
-      const isDir = mode.startsWith('d') || typeStr === 'directory'
-      const isLink = mode.startsWith('l') || typeStr === 'symbolic link'
-      const size = Number(sizeStr)
-      const mtime = Number(mtimeStr)
-      entries.push({
-        name,
-        path: dir === '/' ? `/${name}` : `${dir}/${name}`,
-        kind: isDir ? 'dir' : isLink ? 'link' : typeStr === 'regular file' ? 'file' : 'other',
-        size: isDir || !Number.isFinite(size) ? null : size,
-        mtime: Number.isFinite(mtime) && mtime > 0 ? mtime * 1000 : null,
-        mode
-      })
+      const e = parseStatLine(line)
+      if (!e) continue
+      entries.push({ ...e, path: joinRemote(dir, e.name) })
     }
 
     // 目录在前，同类按名称自然序（1、2、10 而不是 1、10、2）
@@ -508,6 +572,137 @@ export class AdbClient {
     }
 
     return { ok: true, ...empty }
+  }
+
+  /**
+   * 新建目录（父目录不存在时一并创建，`mkdir -p` 语义）。
+   * 退出码：3 = 同名已存在、5 = 创建失败（权限/只读挂载）。
+   */
+  async makeDir(serial: string, remotePath: string): Promise<AdbShellResult> {
+    const p = normalizeRemotePath(remotePath)
+    const q = shQuote(p)
+    const script =
+      `if [ -e ${q} ] || [ -L ${q} ]; then echo EXISTS; exit 3; fi; ` +
+      `mkdir -p ${q} || exit 5`
+    return this.shell(serial, script, 20000)
+  }
+
+  /**
+   * 同目录内重命名（只改名字，不跨目录；跨目录用 transferPaths 的 move）。
+   * 退出码：3 = 目标名已存在、4 = 源不存在、5 = mv 失败。
+   */
+  async renamePath(serial: string, remotePath: string, newName: string): Promise<AdbShellResult> {
+    const src = normalizeRemotePath(remotePath)
+    const name = (newName || '').trim()
+    if (!name || name.includes('/') || name === '.' || name === '..') {
+      return { code: -1, stdout: '', stderr: '名字不能为空，也不能包含 /' }
+    }
+    if (PROTECTED_PATHS.has(src)) {
+      return { code: -1, stdout: '', stderr: `已拒绝改动受保护路径：${src}` }
+    }
+    const target = joinRemote(remoteParent(src) ?? '/', name)
+    if (target === src) return { code: 0, stdout: '', stderr: '' }
+    const qs = shQuote(src)
+    const qt = shQuote(target)
+    const script =
+      `if [ ! -e ${qs} ] && [ ! -L ${qs} ]; then echo MISSING; exit 4; fi; ` +
+      `if [ -e ${qt} ] || [ -L ${qt} ]; then echo EXISTS; exit 3; fi; ` +
+      `mv ${qs} ${qt} || exit 5`
+    return this.shell(serial, script, 30000)
+  }
+
+  /**
+   * 在当前目录下**含子目录**按文件名搜索（不区分大小写的子串匹配）。
+   *
+   * 两趟：`find` 只拿名字（快），再用**一次**批量 `stat` 补齐大小/时间 ——
+   * 逐个 stat 300 个文件要 6 秒，批量只要 0.4 秒。
+   * 上限 300 条（`truncated` 标记），避免在 /sdcard 上搜 "a" 时把 UI 卡死。
+   */
+  async searchPaths(serial: string, dir: string, query: string, limit = 300): Promise<RemoteSearchResult> {
+    const base = normalizeRemotePath(dir)
+    const q = (query || '').trim()
+    const empty = { ok: true, path: base, query: q, entries: [] as RemoteEntry[], truncated: false }
+    if (!q) return empty
+    if (/[\r\n]/.test(q)) return { ...empty, ok: false, message: '搜索词不能含换行' }
+
+    // 用户输入当子串，转义 glob 元字符，避免 "*.apk" 这类输入被当成通配符
+    const escaped = q.replace(/[*?[\]\\]/g, (m) => `\\${m}`)
+    const pattern = shQuote(`*${escaped}*`)
+    const script =
+      `cd ${shQuote(base)} 2>&1 || exit 9; ` +
+      `test -r . && test -x . || { echo 'Permission denied'; exit 8; }; ` +
+      `find . -iname ${pattern} 2>/dev/null | head -n ${limit + 1}; exit 0`
+    const r = await this.shell(serial, script, 30000)
+    if (r.code === 9 || r.code === 8) {
+      const msg = (r.stdout || r.stderr).trim()
+      return { ...empty, ok: false, message: msg || '无法读取该目录' }
+    }
+
+    const rels = r.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const truncated = rels.length > limit
+    const kept = rels.slice(0, limit)
+    if (kept.length === 0) return empty
+
+    const abs = kept.map((p) => joinRemote(base, p.replace(/^\.\//, '')))
+    const statCmd = `stat -c '%A|%s|%Y|%F|%n' ${abs.map((p) => shQuote(p)).join(' ')} 2>/dev/null`
+    const s = await this.shell(serial, statCmd, 30000)
+
+    const entries: RemoteEntry[] = []
+    for (const line of s.stdout.split(/\r?\n/)) {
+      if (!line) continue
+      const e = parseStatLine(line)
+      if (!e) continue
+      const full = normalizeRemotePath(e.name)
+      entries.push({ ...e, name: full.split('/').filter(Boolean).pop() || full, path: full })
+    }
+    // find 的顺序取决于文件系统，按路径自然序排一下更稳（同目录的排在一起）
+    entries.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN', { numeric: true, sensitivity: 'base' }))
+    return { ok: true, path: base, query: q, entries, truncated }
+  }
+
+  /**
+   * 安装设备上已存在的 APK。
+   *
+   * ⚠️ 不能用 `pm install /sdcard/x.apk`：Android 11+ 起 system_server 读不到
+   * fuse 挂载的 /sdcard（实测报 `System server has no access to read file context
+   * u:object_r:fuse:s0` + `Consider using a file under /data/local/tmp/`）。
+   * 正解是把内容从 shell 流进去：`cat <apk> | pm install -r -S <字节数>` ——
+   * 不落地临时文件、不占双份空间，也不受 /data/local/tmp 容量限制。
+   *
+   * 覆盖升级（-r）是默认行为；只有报 VERSION_DOWNGRADE 时才带 `-d` 重试一次
+   * —— 用户点「安装」就是想装，卡在"已装版本更高"上没意义，但要告诉他这是降级安装。
+   */
+  async installApk(serial: string, remotePath: string): Promise<{ ok: boolean; message: string }> {
+    const p = normalizeRemotePath(remotePath)
+    if (!/\.apk$/i.test(p)) return { ok: false, message: '只能安装 .apk 文件' }
+    const q = shQuote(p)
+    // 4 = 文件不存在、5 = 拿不到文件大小；其余交给 pm 自己报
+    const script = (extra: string): string =>
+      `f=${q}; if [ ! -f "$f" ]; then echo QZRS_MISSING; exit 4; fi; ` +
+      `s=$(stat -c %s "$f") || { echo QZRS_NOSIZE; exit 5; }; ` +
+      `cat "$f" | pm install -r ${extra}-S "$s" 2>&1`
+
+    let downgraded = false
+    let r = await this.shell(serial, script(''), 240000)
+    let out = `${r.stdout}\n${r.stderr}`.trim()
+    if (r.code === 4 || out.includes('QZRS_MISSING')) return { ok: false, message: `文件不存在：${p}` }
+    if (r.code === 5 || out.includes('QZRS_NOSIZE')) return { ok: false, message: `读不到文件大小：${p}` }
+    if (!/Success/i.test(out) && /VERSION_DOWNGRADE/i.test(out)) {
+      downgraded = true
+      r = await this.shell(serial, script('-d '), 240000)
+      out = `${r.stdout}\n${r.stderr}`.trim()
+    }
+    if (/Success/i.test(out)) {
+      const nm = remoteBase(p)
+      return { ok: true, message: downgraded ? `已降级安装（手机上是更高版本）：${nm}` : `已安装：${nm}` }
+    }
+
+    // pm 的失败原因是一串 INSTALL_FAILED_xxx，翻译成人话
+    const hint = pmInstallHint(out)
+    return { ok: false, message: hint || out.replace(/^Failure\s*\[?|\]?$/g, '') || '安装失败' }
   }
 
   /** Capture a binary stream from `exec-out` (e.g. screencap). Returns raw Buffer. */

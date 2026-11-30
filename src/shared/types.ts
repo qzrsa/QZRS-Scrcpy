@@ -515,6 +515,23 @@ export interface FileTransferResult {
   failed: { name: string; message: string }[]
 }
 
+/**
+ * 设备端「在当前目录下含子目录搜索」的结果。
+ *
+ * 走 `find . -iname '*q*'` 只拿名字，再用一次批量 `stat` 补齐大小/时间 ——
+ * 逐个 `stat` 太慢（300 个文件单进程约 6 秒），批量一次约 0.4 秒。
+ */
+export interface RemoteSearchResult {
+  ok: boolean
+  /** 搜索起点（规范化后的目录） */
+  path: string
+  query: string
+  entries: RemoteEntry[]
+  /** 命中数超过上限被截断（当前上限 300） */
+  truncated: boolean
+  message?: string
+}
+
 /** `devices:scan` 的返回：局域网 5555 端口扫描结果 */
 export interface LanScanResult {
   ok: boolean
