@@ -78,6 +78,18 @@ interface Props {
    * 建会话时定死，改设置需重新连接才生效（与 decoderAcceleration 同一套语义）。
    */
   videoBuffer?: number
+  /**
+   * 宫格模式：多设备宫格里的一格。为 true 时不显示按键调试浮层、不处理键盘事件
+   * （键盘动作由外层按「聚焦格」路由），只保留鼠标/触摸手势与手柄；容器改用
+   * `.mirror-wrap--cell` 让父级宫格决定尺寸，而不是自己铺满 stage。
+   */
+  compact?: boolean
+  /**
+   * 键盘是否归本实例处理。宫格模式下多个 MirrorView 会各自注册 window 级 keydown，
+   * 只有「聚焦的那一格」应该放行键盘，其余格子的键盘监听必须停掉，否则按一下键
+   * 会广播到所有格子。单屏恒为 true；宫格由外层按 activeSerial 决定。
+   */
+  keyboardEnabled?: boolean
 }
 
 /**
@@ -105,7 +117,9 @@ export function MirrorView({
   autoFit = true,
   videoBuffer = 0,
   gamepad = false,
-  onGamepadState
+  onGamepadState,
+  compact = false,
+  keyboardEnabled = true
 }: Props): JSX.Element {
   const wrapRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -862,6 +876,9 @@ export function MirrorView({
 
   // Keyboard listeners on the window (input works even when canvas not hovered).
   useEffect(() => {
+    // 宫格里非聚焦的格子不放行键盘：每个实例都会注册 window 级 keydown，
+    // 不挡掉的话按一下键 N 个格子各发一遍。
+    if (!keyboardEnabled) return
     const onKeyDown = (e: KeyboardEvent): void => {
       if (!session) return
       // Skip if focus is on an input/textarea — let native handlers deal with it
@@ -929,7 +946,7 @@ export function MirrorView({
       window.removeEventListener('keyup', onKeyUp)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.sessionId, send])
+  }, [session?.sessionId, send, keyboardEnabled])
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
     if (!session) return
@@ -1018,7 +1035,7 @@ export function MirrorView({
   return (
     // ⚠️ 全屏也要带 --fit：wrap 必须有确定的宽高，否则它是内容尺寸、跟着画布变，
     //    fitCanvas 量它再写画布就成了循环引用（画布变→wrap 变→RO 再触发→再量…）。
-    <div className={`mirror-wrap${autoFit ? ' mirror-wrap--fit' : ''}`} ref={wrapRef}>
+    <div className={`mirror-wrap${compact ? ' mirror-wrap--cell' : ''}${autoFit ? ' mirror-wrap--fit' : ''}`} ref={wrapRef}>
       <canvas
         ref={canvasRef}
         className="mirror-canvas"
@@ -1041,7 +1058,7 @@ export function MirrorView({
           onClose={onEditClose ?? (() => { /* noop */ })}
         />
       )}
-      {debug && debugLines.length > 0 && (
+      {debug && !compact && debugLines.length > 0 && (
         <div className="mirror-debug-overlay">
           {debugLines.map((l, i) => (
             <div key={i}>{l}</div>

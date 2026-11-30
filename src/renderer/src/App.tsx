@@ -11,7 +11,7 @@ import { ToolsPanel } from './components/ToolsPanel'
 import { ScriptPanel } from './components/ScriptPanel'
 import { ClipboardDialog } from './components/ClipboardDialog'
 import { StatsOverlay } from './components/StatsOverlay'
-import { IconPhone, IconFullscreen } from './components/icons'
+import { IconPhone, IconFullscreen, IconGrid } from './components/icons'
 import { useStageFileDrop, pushFilesToDevice, DROP_TARGET } from './filedrop'
 
 type Panel = 'settings' | 'keymap' | 'tools' | 'script'
@@ -31,6 +31,8 @@ export default function App(): JSX.Element {
   const [connectOpen, setConnectOpen] = useState(false)
   const [clipboardOpen, setClipboardOpen] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
+  /** 多设备宫格：把全部投屏会话并排铺开，点某格聚焦回单屏 */
+  const [gridView, setGridView] = useState(false)
   const [recording, setRecording] = useState(false)
   const [screenshot, setScreenshot] = useState<string | null>(null)
   const [toast, setToast] = useState<Toast | null>(null)
@@ -134,6 +136,8 @@ export default function App(): JSX.Element {
 
   const activeSession = sessions.find((s) => s.serial === activeSerial) ?? null
   const activeTransport = devices.find((d) => d.serial === activeSession?.serial)?.transport ?? null
+  /** 宫格视图铺的是「所有正在推流的会话」（connecting/error 不进格） */
+  const streamingSessions = sessions.filter((s) => s.status === 'streaming')
 
   // 侧栏更新提示：只在"有新版本" / "已下好待重启"时出现，其余状态不打扰
   const updateHint =
@@ -275,6 +279,28 @@ export default function App(): JSX.Element {
     [activeSession, sessions, settings.groupControl]
   )
 
+  /**
+   * 宫格视图里每个格子的输入要定向到**它自己那台设备**（点 A 格不该碰到 B 格）。
+   * 群控开启时仍广播（语义与单屏一致）；否则只发给该 session。
+   */
+  const sendTo = useCallback(
+    (serial: string): ((cmd: ControlCommand) => void) => {
+      return (cmd: ControlCommand): void => {
+        const s = sessions.find((x) => x.serial === serial && x.status === 'streaming')
+        if (!s) return
+        if (settings.groupControl) {
+          const ids = sessions.filter((x) => x.status === 'streaming').map((x) => x.sessionId)
+          if (ids.length > 1) {
+            void window.api.broadcastControl(ids, cmd)
+            return
+          }
+        }
+        window.api.sendControl(s.sessionId, cmd)
+      }
+    },
+    [sessions, settings.groupControl]
+  )
+
   const handleScreenshot = async (): Promise<void> => {
     if (!activeSession) return
     const r = await window.api.screenshot(activeSession.serial)
@@ -335,6 +361,30 @@ export default function App(): JSX.Element {
     void updateSettings({ ...settings, groupControl: next })
     showToast(next ? '群控已开启（输入将广播到所有会话）' : '群控已关闭', 'success')
   }
+
+  /**
+   * 宫格视图：多台设备并排。进入时确保有一个「聚焦设备」（activeSerial），
+   * 键盘事件只路由给它；退出时恢复单屏（activeSerial 仍是聚焦的那台）。
+   */
+  const toggleGrid = (): void => {
+    if (streamingSessions.length < 2) {
+      showToast('宫格视图需要至少 2 台设备在投屏', 'info')
+      return
+    }
+    setGridView((v) => {
+      const next = !v
+      // 进入宫格时若当前聚焦设备不在推流列表里，把焦点落到第一台，保证键盘有明确归属。
+      if (next && !streamingSessions.some((s) => s.serial === activeSerial)) {
+        setActiveSerial(streamingSessions[0].serial)
+      }
+      return next
+    })
+  }
+
+  // 投屏会话掉到 1 台以下时，宫格没有意义，自动退回单屏。
+  useEffect(() => {
+    if (gridView && streamingSessions.length < 2) setGridView(false)
+  }, [gridView, streamingSessions.length])
 
   /**
    * 手柄模拟开关。
@@ -423,8 +473,11 @@ export default function App(): JSX.Element {
           fullscreen={fullscreen}
           infoActive={statsOpen}
           keymapEditing={keymapEditing}
+          gridView={gridView}
+          sessionCount={streamingSessions.length}
           send={send}
           onToggleGroupControl={toggleGroupControl}
+          onToggleGrid={toggleGrid}
           gamepad={settings.gamepadUhid === true}
           onToggleGamepad={toggleGamepad}
           onToggleFullscreen={() => setFullscreen((f) => !f)}
@@ -441,28 +494,60 @@ export default function App(): JSX.Element {
         />
 
         <div className={`stage ${drop.dragging ? 'drop-active' : ''}`} {...drop.handlers}>
-          {activeSession ? (
-          <MirrorView
-            session={activeSession}
-            send={send}
-            onError={(m) => showToast(m, 'error')}
-            decoderAcceleration={settings.decoderAcceleration}
-            onStats={handleRenderStats}
-            autoFit={settings.mirrorAutoFit !== false}
-            videoBuffer={settings.session.videoBuffer ?? 0}
-            keymap={activeKeymap}
-            editing={keymapEditing}
-            // 按键调试日志：设置项（原先工具栏的「D」按钮），保存后生效
-            debug={settings.debugLog === true}
-            fileLog={settings.debugLogToFile}
-            recording={scriptRecording}
-            onRecordGesture={handleRecordLine}
-            onRecordKey={handleRecordLine}
-            onEditClose={() => setKeymapEditing(false)}
-            onKeymapChange={handleKeymapChange}
-            gamepad={settings.gamepadUhid === true}
-            onGamepadState={handleGamepadState}
-          />
+          {gridView && streamingSessions.length > 0 ? (
+            <div className="grid-stage">
+              {streamingSessions.map((s) => (
+                <div
+                  key={s.sessionId}
+                  className={`grid-cell ${s.serial === activeSerial ? 'grid-cell--active' : ''}`}
+                  onClick={() => setActiveSerial(s.serial)}
+                  title={`点击聚焦 ${s.deviceName || s.serial}`}
+                >
+                  <div className="grid-cell-head">
+                    <span className="live-badge">●</span>
+                    <span className="grid-cell-name">{s.deviceName || s.serial}</span>
+                    <span className="grid-cell-serial">{s.serial}</span>
+                  </div>
+                  <div className="grid-cell-body">
+                    <MirrorView
+                      session={s}
+                      send={sendTo(s.serial)}
+                      onError={(m) => showToast(m, 'error')}
+                      decoderAcceleration={settings.decoderAcceleration}
+                      autoFit
+                      videoBuffer={settings.session.videoBuffer ?? 0}
+                      keymap={activeKeymap}
+                      compact
+                      keyboardEnabled={s.serial === activeSerial}
+                      gamepad={settings.gamepadUhid === true && s.serial === activeSerial}
+                      onGamepadState={handleGamepadState}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : activeSession ? (
+            <MirrorView
+              session={activeSession}
+              send={send}
+              onError={(m) => showToast(m, 'error')}
+              decoderAcceleration={settings.decoderAcceleration}
+              onStats={handleRenderStats}
+              autoFit={settings.mirrorAutoFit !== false}
+              videoBuffer={settings.session.videoBuffer ?? 0}
+              keymap={activeKeymap}
+              editing={keymapEditing}
+              // 按键调试日志：设置项（原先工具栏的「D」按钮），保存后生效
+              debug={settings.debugLog === true}
+              fileLog={settings.debugLogToFile}
+              recording={scriptRecording}
+              onRecordGesture={handleRecordLine}
+              onRecordKey={handleRecordLine}
+              onEditClose={() => setKeymapEditing(false)}
+              onKeymapChange={handleKeymapChange}
+              gamepad={settings.gamepadUhid === true}
+              onGamepadState={handleGamepadState}
+            />
           ) : (
             <div className="empty-state">
               <div className="big-phone">
@@ -473,7 +558,7 @@ export default function App(): JSX.Element {
             </div>
           )}
 
-          {activeSession && statsOpen && (
+          {activeSession && statsOpen && !gridView && (
             <StatsOverlay session={activeSession} transport={activeTransport} net={netStats} render={renderStats} />
           )}
 

@@ -212,6 +212,15 @@ export const IconLayers = (p: P): JSX.Element => (
     <path d="m3 17 9 5 9-5" />
   </svg>
 )
+/** 宫格视图：把多台设备的画面并排铺开（2×2 网格）。 */
+export const IconGrid = (p: P): JSX.Element => (
+  <svg {...base(p)}>
+    <rect x="3" y="3" width="7" height="7" rx="1" />
+    <rect x="14" y="3" width="7" height="7" rx="1" />
+    <rect x="3" y="14" width="7" height="7" rx="1" />
+    <rect x="14" y="14" width="7" height="7" rx="1" />
+  </svg>
+)
 export const IconSun = (p: P): JSX.Element => (
   <svg {...base(p)}>
     <circle cx="12" cy="12" r="4" />

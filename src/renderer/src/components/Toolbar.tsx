@@ -18,7 +18,8 @@ import {
   IconSettings,
   IconLayers,
   IconGamepad,
-  IconInfo
+  IconInfo,
+  IconGrid
 } from './icons'
 import { KEYCODE } from '../keycodes'
 
@@ -31,8 +32,14 @@ interface Props {
   fullscreen: boolean
   infoActive: boolean
   keymapEditing: boolean
+  /** 多设备宫格是否开启 */
+  gridView: boolean
+  /** 当前投屏会话数（宫格按钮仅在 >1 台时可用） */
+  sessionCount: number
   send: (cmd: ControlCommand) => void
   onToggleGroupControl: () => void
+  /** 宫格视图开关 */
+  onToggleGrid: () => void
   /** 手柄模拟（UHID）开关 */
   onToggleGamepad: () => void
   onToggleFullscreen: () => void
@@ -119,6 +126,21 @@ export function Toolbar(p: Props): JSX.Element {
         onClick={p.onToggleGroupControl}
       >
         <IconLayers width={19} height={19} />
+      </button>
+
+      <button
+        className={`icon-btn ${p.gridView ? 'start' : ''}`}
+        disabled={disabled || p.sessionCount < 2}
+        title={
+          p.sessionCount < 2
+            ? '宫格视图（需要至少 2 台设备在投屏）'
+            : p.gridView
+              ? '退出宫格视图'
+              : '宫格视图：所有投屏设备并排'
+        }
+        onClick={p.onToggleGrid}
+      >
+        <IconGrid width={19} height={19} />
       </button>
 
       <button
