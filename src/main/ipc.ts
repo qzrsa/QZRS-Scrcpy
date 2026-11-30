@@ -3,9 +3,9 @@ import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, basename, dirname } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { AdbClient, deepScanSubnets, fastScanSubnets, normalizeRemotePath, pairSucceeded, scanLanAdb } from './adb'
+import { AdbClient, deepScanSubnets, fastScanSubnets, normalizeRemotePath, pairSucceeded, physicalSubnets, scanLanAdb } from './adb'
 import { mergeRanges, parseSubnets, subnetPrefixToRange, type IpRange, type ParsedSubnets } from '@shared/subnet'
-import { mergeDeviceHistory } from './devices'
+import { mergeDeviceHistory, pickReconnectTargets } from './devices'
 import { ScrcpySession } from './session'
 import { Store, debugLogDirCandidates } from './stores'
 import { DebugFileLogger } from './debuglog'
@@ -421,6 +421,8 @@ export function registerIpc(store: Store): AppManager {
   // tcpip 历史设备静默重试（手机后上线/换网也能自动恢复）。USB 设备插上即在线，不参与。
   let reconnectBusy = false
   let reconnectTimer: NodeJS.Timeout | null = null
+  /** 跳过重复地址的日志只打一次（每 30s 一轮，重复打会刷屏） */
+  let reconnectLoggedOnce = false
 
   async function autoReconnectHistory(): Promise<void> {
     if (reconnectBusy) return
@@ -432,10 +434,16 @@ export function registerIpc(store: Store): AppManager {
       } catch {
         return // adb 路径没配好，等下次
       }
-      // 只补 tcpip 历史（serial 形如 10.126.126.111:5555）且当前不在线的
-      const targets = store
-        .getDeviceHistory()
-        .filter((h) => /^[0-9.]+:\d+$/.test(h.serial) && !lastLiveSerials.has(h.serial))
+      // 历史是按 serial 累加的：同一台手机常留下「换端口」和「换网段」的重复条目。
+      // pickReconnectTargets 会裁掉重复（同 IP 只留 5555、同机优先物理网段），
+      // 否则启动时会对一串注定失败的地址挨个 connect（每个 10s 超时），
+      // 而且用户可能选到虚拟网那条导致投屏绕远路（掉帧）。
+      const plan = pickReconnectTargets(store.getDeviceHistory(), lastLiveSerials, physicalSubnets())
+      if (plan.skipped.length > 0 && !reconnectLoggedOnce) {
+        reconnectLoggedOnce = true
+        send('log', `[重连] 跳过 ${plan.skipped.length} 个重复地址：${plan.skipped.map((s) => s.serial).join('、')}`)
+      }
+      const targets = plan.targets
       if (targets.length === 0) return
       // 并发 connect；单次 10s 上限，避免不可达 IP 长时间挂住
       await Promise.all(targets.map((h) => a.connect(h.serial, 10000).catch(() => null)))
