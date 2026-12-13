@@ -41,12 +41,31 @@ export function AppProvider({ children }: { children: ReactNode }): JSX.Element 
     settingsRef.current = settings
   }, [settings])
 
+  /**
+   * 设备列表的「到达顺序」保护。
+   *
+   * `devices:changed` 事件与 `listDevices` / `refreshDevices` 的回包可能**交叉到达**：
+   * 例如启动时先用 invoke 拉一次列表（回包较慢），期间主进程把设备连上并推送了
+   * 变更事件 —— 若随后让那条更旧的回包生效，UI 就停在「离线」，而且之后不会再有
+   * 事件纠正（设备状态没变）。所以每次事件都自增序号，回包只在「期间没有新事件」
+   * 时生效。
+   */
+  const devEventSeq = useRef(0)
+  const applyDevices = useCallback((list: DeviceInfo[]) => {
+    devEventSeq.current += 1
+    setDevices(list)
+  }, [])
+  const applyDevicesReply = useCallback((list: DeviceInfo[], seenSeq: number) => {
+    if (devEventSeq.current === seenSeq) setDevices(list)
+  }, [])
+
   useEffect(() => {
+    // 先订阅、后拉列表：反过来会漏掉「拉取期间到达」的变更事件
+    const seenSeq = devEventSeq.current
+    const offDev = window.api.onDevicesChanged(applyDevices)
     void window.api.getSettings().then(setSettings)
     void window.api.getKeymaps().then(setKeymaps)
-    void window.api.listDevices().then(setDevices)
-
-    const offDev = window.api.onDevicesChanged(setDevices)
+    void window.api.listDevices().then((list) => applyDevicesReply(list, seenSeq))
     const offState = window.api.onSessionState((e) => {
       if (e.state === 'started') {
         setSessions((prev) => [
@@ -105,8 +124,10 @@ export function AppProvider({ children }: { children: ReactNode }): JSX.Element 
   }, [])
 
   const refreshDevices = useCallback(() => {
-    void window.api.refreshDevices().then(setDevices)
-  }, [])
+    // 同样防乱序：回包只在期间没有新事件时生效
+    const seenSeq = devEventSeq.current
+    void window.api.refreshDevices().then((list) => applyDevicesReply(list, seenSeq))
+  }, [applyDevicesReply])
 
   const startSession = useCallback(async (serial: string, overrides?: Partial<SessionOptions>) => {
     const opts: SessionOptions = {

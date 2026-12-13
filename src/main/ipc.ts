@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { AdbClient, deepScanSubnets, fastScanSubnets, groupMdnsServices, normalizeRemotePath, pairSucceeded, parseMdnsServices, physicalSubnets, scanLanAdb } from './adb'
 import { mergeRanges, parseSubnets, subnetPrefixToRange, type IpRange, type ParsedSubnets } from '@shared/subnet'
 import { mergeDeviceHistory, pickReconnectTargets } from './devices'
+import { CoalescingRunner } from './coalesce'
 import { ScrcpySession } from './session'
 import { Store, debugLogDirCandidates } from './stores'
 import { DebugFileLogger } from './debuglog'
@@ -399,8 +400,22 @@ export function registerIpc(store: Store): AppManager {
 
   // 当前 adb 在线的 serial 集合（自动重连用来判断哪些历史设备真的离线）
   let lastLiveSerials = new Set<string>()
+  /**
+   * 每个 serial 的 adb 状态（`device` / `offline` / `unauthorized` …）。
+   * ★ `offline` 不算「在线」：那是 adb 留着的半死 transport（手机睡过去、切网、
+   *   reboot 后都会有），此时 `adb connect` 只会回 `already connected`，必须先
+   *   `adb disconnect` 才有救。自动重连必须把它当成「待重连」，否则永远连不回来。
+   */
+  let lastLiveStates = new Map<string, string>()
+  /** 真正可用的 serial（排除 offline）：pickReconnectTargets 只认这个集合 */
+  let lastUsableSerials = new Set<string>()
 
-  async function refreshDevices(): Promise<DeviceInfo[]> {
+  /**
+   * 读一次 adb 设备表并把差异推给渲染层。
+   *
+   * ★★ **必须串行化**（见下方 refreshDevices）。这里只做「读 + diff + 推送」。
+   */
+  async function readDevicesOnce(): Promise<DeviceInfo[]> {
     let live: DeviceInfo[] = []
     try {
       live = await ensureAdb().devices()
@@ -408,13 +423,40 @@ export function registerIpc(store: Store): AppManager {
       /* adb 不可用时至少把历史设备列出来 */
     }
     lastLiveSerials = new Set(live.map((d) => d.serial))
+    lastLiveStates = new Map(live.map((d) => [d.serial, d.state]))
+    lastUsableSerials = new Set(live.filter((d) => d.state !== 'offline').map((d) => d.serial))
     const list = refreshWithHistory(live)
     const json = JSON.stringify(list)
     if (json !== lastDevicesJson) {
-      lastDevicesJson = json
-      send('devices:changed', list)
+      // ★ 窗口还没就绪（启动早期）时**不要记账**：否则这次变更就被永久吞掉，
+      //   之后同样的内容 diff 不再成立，渲染层永远等不到推送。
+      const win = getWin()
+      if (win && !win.isDestroyed()) {
+        lastDevicesJson = json
+        win.webContents.send('devices:changed', list)
+      }
     }
     return list
+  }
+
+  // ---- refreshDevices 串行化 ----
+  /**
+   * 刷新设备列表（并发安全）。
+   *
+   * ★★ **为什么必须串行**：这里有 14 个并发入口（`track-devices` 推送、启动时的
+   * `autoReconnectHistory`、`devices:list` / `devices:refresh`、各种操作后的刷新）。
+   * 之前每个调用各自 `await adb devices -l`，响应**可能乱序回来**：
+   * 一条「connect 之前发出、connect 之后才返回」的旧结果会把新结果覆盖掉，
+   * `lastDevicesJson` 也随之变回旧值；而 adb 之后不会再推变更事件（设备早已连上），
+   * UI 就**永久停在离线**。这正是「打开软件偶尔显示离线，右键重连一下才好」的成因
+   * ——右键会重新走一次刷新，把正确的列表推回来。
+   *
+   * 合并/串行逻辑在 CoalescingRunner（src/main/coalesce.ts，有真实单测）。
+   */
+  const deviceRefresher = new CoalescingRunner<DeviceInfo[]>(() => readDevicesOnce(), [])
+
+  function refreshDevices(): Promise<DeviceInfo[]> {
+    return deviceRefresher.request()
   }
 
   // ---- 历史 tcpip 设备自动重连 ----
@@ -425,6 +467,25 @@ export function registerIpc(store: Store): AppManager {
   let reconnectTimer: NodeJS.Timeout | null = null
   /** 跳过重复地址的日志只打一次（每 30s 一轮，重复打会刷屏） */
   let reconnectLoggedOnce = false
+  /** 已打过「恢复成功」日志的 serial（避免每轮都刷） */
+  const reconnectRecovered = new Set<string>()
+  /** 连续失败次数（serial → 次数）：把注定连不上的老地址降频，别拖慢整轮 */
+  const reconnectFails = new Map<string, number>()
+  /** 该 serial 允许的最早下次尝试时刻（毫秒） */
+  const reconnectNextAt = new Map<string, number>()
+
+  /**
+   * 自动重连的单次 `adb connect` 超时。
+   *
+   * ★★ 必须是 30s，**不能更短**。Windows 连一台睡觉/省电状态的手机时实测要
+   * 10~21s（SYN 按 0.5/1/2/4/8s 重传，最后才报 10060）。v1.7.2 及以前这里是
+   * 10s：启动时手机刚好在省电 → connect 的子进程被 SIGKILL → 一直显示离线；
+   * 而右键「重新连接」走 `device:connect` 用的是 `AdbClient.connect` 默认 30s，
+   * 所以手点一下就能连上。两处超时不一致本身就是一个 bug。
+   */
+  const RECONNECT_CONNECT_TIMEOUT_MS = 30000
+  /** 一轮之后仍未上线时的补连超时：此时手机通常已被上一轮唤醒，10s 够用 */
+  const RECONNECT_RETRY_TIMEOUT_MS = 10000
 
   async function autoReconnectHistory(): Promise<void> {
     if (reconnectBusy) return
@@ -438,18 +499,57 @@ export function registerIpc(store: Store): AppManager {
       }
       // 历史是按 serial 累加的：同一台手机常留下「换端口」和「换网段」的重复条目。
       // pickReconnectTargets 会裁掉重复（同 IP 只留 5555、同机优先物理网段），
-      // 否则启动时会对一串注定失败的地址挨个 connect（每个 10s 超时），
+      // 否则启动时会对一串注定失败的地址挨个 connect（每个 30s 超时），
       // 而且用户可能选到虚拟网那条导致投屏绕远路（掉帧）。
-      const plan = pickReconnectTargets(store.getDeviceHistory(), lastLiveSerials, physicalSubnets())
+      //
+      // ★ 传 lastUsableSerials 而不是 lastLiveSerials：状态是 `offline` 的
+      //   transport 属于「待修复」，不能因为它在 adb 设备表里就跳过它。
+      const plan = pickReconnectTargets(store.getDeviceHistory(), lastUsableSerials, physicalSubnets())
       if (plan.skipped.length > 0 && !reconnectLoggedOnce) {
         reconnectLoggedOnce = true
         send('log', `[重连] 跳过 ${plan.skipped.length} 个重复地址：${plan.skipped.map((s) => s.serial).join('、')}`)
       }
-      const targets = plan.targets
+      // 降频：连续失败的老地址先歇一会儿，不然每轮都要等它 30s 超时
+      const now = Date.now()
+      const targets = plan.targets.filter((h) => (reconnectNextAt.get(h.serial) ?? 0) <= now)
       if (targets.length === 0) return
-      // 并发 connect；单次 10s 上限，避免不可达 IP 长时间挂住
-      await Promise.all(targets.map((h) => a.connect(h.serial, 10000).catch(() => null)))
+      const before = new Set(lastUsableSerials)
+
+      // ① 半死 transport 先断：adb 对「已有（坏）连接」的地址只会回 already connected，
+      //    connect 救不回来 —— 这也是用户手动「重新连接」能好的原因之一。
+      const stale = targets.filter((h) => lastLiveStates.get(h.serial) === 'offline')
+      if (stale.length > 0) {
+        await Promise.all(stale.map((h) => a.disconnect(h.serial).catch(() => null)))
+      }
+      // ② 正式 connect（并发；单个 30s 上限）
+      await Promise.all(targets.map((h) => a.connect(h.serial, RECONNECT_CONNECT_TIMEOUT_MS).catch(() => null)))
       await refreshDevices() // connect 是幂等的（已连接立即返回），刷新走 diff，不会惊动 UI
+
+      // ③ 一轮没连上就立刻补一次：手机等 30s 后的下一轮，用户早就以为软件坏了
+      const missing = targets.filter((h) => !lastUsableSerials.has(h.serial))
+      if (missing.length > 0) {
+        await Promise.all(missing.map((h) => a.disconnect(h.serial).catch(() => null)))
+        await Promise.all(missing.map((h) => a.connect(h.serial, RECONNECT_RETRY_TIMEOUT_MS).catch(() => null)))
+        await refreshDevices()
+      }
+
+      // ④ 记账：成功的清零 + 打一条恢复日志；失败的按次数退避（10s/20s/40s，封顶 90s）
+      for (const h of targets) {
+        if (lastUsableSerials.has(h.serial)) {
+          reconnectFails.delete(h.serial)
+          reconnectNextAt.delete(h.serial)
+          if (!before.has(h.serial) && !reconnectRecovered.has(h.serial)) {
+            reconnectRecovered.add(h.serial)
+            send('log', `[重连] ${h.serial} 已连接`)
+          }
+        } else {
+          const n = (reconnectFails.get(h.serial) ?? 0) + 1
+          reconnectFails.set(h.serial, n)
+          reconnectNextAt.set(h.serial, Date.now() + Math.min(10000 * 2 ** (n - 1), 90000))
+        }
+      }
+      // 设备重新离线后，允许下次恢复时再打一条日志
+      for (const s of [...reconnectRecovered]) if (!lastUsableSerials.has(s)) reconnectRecovered.delete(s)
     } finally {
       reconnectBusy = false
     }
@@ -457,7 +557,9 @@ export function registerIpc(store: Store): AppManager {
 
   function startAutoReconnect(): void {
     if (reconnectTimer) return
-    void autoReconnectHistory()
+    // 先等第一次设备表读出结果再重连：否则 lastUsableSerials 还是空集，
+    // 可能把「已经在线、只是走另一条网络」的设备又 connect 一遍（多出重复 transport）。
+    void refreshDevices().then(() => autoReconnectHistory())
     reconnectTimer = setInterval(() => void autoReconnectHistory(), 30000)
   }
 
@@ -1499,6 +1601,11 @@ export function registerIpc(store: Store): AppManager {
   ipcMain.handle('device:connect', async (_e, hostPort: string) => {
     try {
       const a = ensureAdb()
+      // 半死 transport（state=offline）先断一次：否则 adb 只回 already connected，
+      // 用户会看到「点了重新连接还是离线」。正常在线/没连过的地址不受影响。
+      if (lastLiveStates.get(hostPort) === 'offline') {
+        await a.disconnect(hostPort).catch(() => null)
+      }
       const r = await a.connect(hostPort)
       await refreshDevices()
       return { ok: r.code === 0 || r.stdout.includes('connected'), message: (r.stdout || r.stderr).trim() }
