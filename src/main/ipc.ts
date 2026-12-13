@@ -398,8 +398,6 @@ export function registerIpc(store: Store): AppManager {
     return mergeDeviceHistory(live, store.rememberDevices(live))
   }
 
-  // 当前 adb 在线的 serial 集合（自动重连用来判断哪些历史设备真的离线）
-  let lastLiveSerials = new Set<string>()
   /**
    * 每个 serial 的 adb 状态（`device` / `offline` / `unauthorized` …）。
    * ★ `offline` 不算「在线」：那是 adb 留着的半死 transport（手机睡过去、切网、
@@ -422,7 +420,6 @@ export function registerIpc(store: Store): AppManager {
     } catch {
       /* adb 不可用时至少把历史设备列出来 */
     }
-    lastLiveSerials = new Set(live.map((d) => d.serial))
     lastLiveStates = new Map(live.map((d) => [d.serial, d.state]))
     lastUsableSerials = new Set(live.filter((d) => d.state !== 'offline').map((d) => d.serial))
     const list = refreshWithHistory(live)
@@ -502,7 +499,7 @@ export function registerIpc(store: Store): AppManager {
       // 否则启动时会对一串注定失败的地址挨个 connect（每个 30s 超时），
       // 而且用户可能选到虚拟网那条导致投屏绕远路（掉帧）。
       //
-      // ★ 传 lastUsableSerials 而不是 lastLiveSerials：状态是 `offline` 的
+      // ★ 传 lastUsableSerials 而不是「adb 表里的全部 serial」：状态是 `offline` 的
       //   transport 属于「待修复」，不能因为它在 adb 设备表里就跳过它。
       const plan = pickReconnectTargets(store.getDeviceHistory(), lastUsableSerials, physicalSubnets())
       if (plan.skipped.length > 0 && !reconnectLoggedOnce) {
