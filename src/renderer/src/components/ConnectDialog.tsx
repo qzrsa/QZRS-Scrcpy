@@ -29,9 +29,9 @@ const PAIRED_IPS_KEY = 'qzrs.pairedIps'
  * 现在：
  *   - 三个页签分流，默认停在「无线调试」；
  *   - 配对卡常驻「无线调试」页签顶部，标题就用手机上的菜单名「使用配对码配对设备」；
- *   - 地址/端口全部自动识别（mDNS 的 `_adb-tls-pairing._tcp` + `_adb-tls-connect._tcp`），
- *     用户只需要输 6 位配对码，点一次「配对并连接」；
- *   - 识别不到才出现「手动填写地址」；连接端口收进「高级」折叠区；
+ *   - 地址/端口自动识别（mDNS 的 `_adb-tls-pairing._tcp` + `_adb-tls-connect._tcp`）并填进
+ *     输入框，用户只需要输 6 位配对码，点一次「配对并连接」；输入框始终可编辑（v1.7.7 起），
+ *     自动识别值不覆盖用户修改，改过后可一键「恢复自动识别」；连接端口收进「高级」折叠区；
  *   - 删掉与左侧设备列表重复的「已连接的无线设备」。
  */
 export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element {
@@ -48,7 +48,8 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   // ---- 使用配对码配对设备（Android 11+）----
   // 手机「无线调试 → 使用配对码配对设备」弹窗里给出 IP:配对端口 + 6 位配对码；
   // 配对只交换密钥，真正连接要用「无线调试」页上那个**随机端口**（与配对端口不同）。
-  const [addrManual, setAddrManual] = useState(false)
+  // pairIp / pairPort 是地址栏的唯一数据源：自动识别到的值会填进来，但用户随时可以直接改
+  // （v1.7.7 起不再有「自动识别时只读、必须点『手动填写地址』才能改」的隐藏开关）。
   const [pairIp, setPairIp] = useState('')
   const [pairPort, setPairPort] = useState('')
   const [pairCode, setPairCode] = useState('')
@@ -171,37 +172,47 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
 
   // ---- 自动识别出来的地址 / 端口（规则见 ../pairing.ts，有真实单测）----
   const { pair: pairingTarget } = pickPairingHint(mdns)
-  // mDNS 不可用 / 没发现配对请求时没东西可自动填 → 直接给输入框
+  // mDNS 不可用（老 adb / 系统禁组播）时没东西可自动填 → 只能手填，给出明确提示
   const mdnsBroken = mdns !== null && !mdns.ok
-  const manualEffective = addrManual || mdnsBroken
 
   /** 最近一次配对过的手机 IP：配对弹窗关掉后 mDNS 里就没有 pairingTarget 了，靠它继续连 */
   const lastPairedIp = pairedIps.length ? pairedIps[pairedIps.length - 1] : ''
-  const effPairIp = manualEffective ? pairIp.trim() : (pairingTarget?.host ?? lastPairedIp)
-  const effPairPort = manualEffective ? pairPort.trim() : (pairingTarget ? String(pairingTarget.port) : '')
-  // 连接目标：有配对请求时找它的连接服务；没有（弹窗关了/已配对）就按当前 IP 再找一次
-  const linkTarget = pairingTarget
-    ? findLinkFor(mdns?.connects ?? [], pairingTarget.host, pairingTarget.name)
-    : effPairIp
-      ? findLinkFor(mdns?.connects ?? [], effPairIp)
-      : null
+  const effPairIp = pairIp.trim()
+  const effPairPort = pairPort.trim()
+  // 连接目标：同 IP 优先；当前 IP 就是识别到的配对手机时，再按实例名 serial 跨 IP 匹配
+  const linkTarget = findLinkFor(
+    mdns?.connects ?? [],
+    effPairIp,
+    pairingTarget && pairingTarget.host === effPairIp ? pairingTarget.name : undefined
+  )
   const autoLinkPort = linkTarget ? String(linkTarget.port) : ''
   const effLinkPort = effectiveLinkPort(linkPort, linkTarget)
   /** 这台 IP 已经配对过了 → 按钮变成纯「连接」，不再要配对码 */
   const pairedSameIp = effPairIp !== '' && pairedIps.includes(effPairIp)
+  /** 自动识别到的地址/端口被用户改成了别的值 → 给一个「恢复自动识别」的入口 */
+  const pairAutoOverridden =
+    !!pairingTarget &&
+    (effPairIp !== pairingTarget.host || (!pairedSameIp && effPairPort !== String(pairingTarget.port)))
 
-  /** 自动 → 手动：把当前自动识别到的值抄进输入框，避免用户重敲 */
-  const toggleManualAddr = (): void => {
-    if (!addrManual) {
-      const ip0 = pairingTarget?.host ?? lastPairedIp
-      if (!pairIp && ip0) setPairIp(ip0)
-      if (!pairPort && pairingTarget) setPairPort(String(pairingTarget.port))
-      setAddrManual(true)
-    } else {
-      setAddrManual(false)
-      setPairIp('')
-      setPairPort('')
-    }
+  // 配对弹窗被 mDNS 识别到 → 地址/端口自动填进输入框。
+  // effect 只依赖 host/port：2.5s 轮询返回同样的值时不会重跑，用户的修改不会被覆盖；
+  // 换了一台手机 / 重新打开弹窗（端口变化）时才会跟着更新。
+  useEffect(() => {
+    if (!pairingTarget) return
+    setPairIp(pairingTarget.host)
+    setPairPort(String(pairingTarget.port))
+  }, [pairingTarget?.host, pairingTarget?.port])
+
+  // 没有配对弹窗时，地址栏默认填最近配对过的那台手机的 IP（用户清空后不会强行回填）
+  useEffect(() => {
+    setPairIp((cur) => cur || (pairingTarget?.host ?? lastPairedIp))
+  }, [pairingTarget?.host, lastPairedIp])
+
+  /** 把输入框恢复成 mDNS 自动识别到的值 */
+  const restoreAuto = (): void => {
+    if (!pairingTarget) return
+    setPairIp(pairingTarget.host)
+    setPairPort(String(pairingTarget.port))
     setPairStatus(null)
   }
 
@@ -260,7 +271,7 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
     if (alreadyPaired) {
       // 已配对：只要求 IP 合法；配对端口/配对码都不用再要（手机上的配对弹窗早关了）
       if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
-        setPairStatus({ ok: false, text: '没识别到手机 IP：点「手动填写地址」填上手机 IP' })
+        setPairStatus({ ok: false, text: '请在上面地址栏填上手机 IP（例如 10.126.126.111）' })
         return
       }
     } else if (!pairAddrReady(ip, pp)) {
@@ -268,7 +279,7 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
       setPairStatus({
         ok: false,
         text: ipBad
-          ? '没识别到手机 IP：先在手机上点开「使用配对码配对设备」，或点「手动填写地址」'
+          ? '请在上面地址栏填上手机 IP（或先在手机上点开「使用配对码配对设备」，让这里自动识别）'
           : '请填写配对端口（手机配对弹窗里 IP 后面的那串数字）'
       })
       return
@@ -291,7 +302,9 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
       // 连接端口：用户手填 > mDNS 自动识别 > 再查一次 mDNS > 5555
       const manualPort = linkPort.trim()
       let port = effLinkPort
-      if (!manualPort && !autoLinkPort) port = await resolveLinkPort(ip, pairingTarget?.name)
+      if (!manualPort && !autoLinkPort) {
+        port = await resolveLinkPort(ip, pairingTarget && pairingTarget.host === ip ? pairingTarget.name : undefined)
+      }
       const tried: string[] = []
       let target = `${ip}:${port}`
       tried.push(target)
@@ -415,42 +428,34 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
                 </div>
 
                 <div className="pair-addr">
-                  {manualEffective ? (
-                    <div className="row" style={{ gap: 6 }}>
-                      <input
-                        className="text-input"
-                        style={{ width: 150 }}
-                        value={pairIp}
-                        placeholder="手机 IP"
-                        onChange={(e) => setPairIp(e.target.value)}
-                      />
-                      {/* 已配对的手机只需要 IP：配对端口是配对弹窗里那个一次性端口，这里显示只会添乱 */}
-                      {!pairedSameIp && (
-                        <>
-                          <span className="hint">:</span>
-                          <input
-                            className="text-input"
-                            style={{ width: 78 }}
-                            value={pairPort}
-                            placeholder="配对端口"
-                            title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
-                            onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
-                          />
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    <span className={`pair-addr-auto ${pairingTarget || effPairIp ? '' : 'pair-addr-auto--idle'}`}>
-                      {pairingTarget
-                        ? `${pairingTarget.host}:${pairingTarget.port}`
-                        : effPairIp
-                          ? `${effPairIp}${pairedSameIp ? '（已配对）' : ''}`
-                          : '尚未发现配对请求'}
-                    </span>
-                  )}
-                  {!mdnsBroken && (
-                    <button className="link-btn" onClick={toggleManualAddr}>
-                      {addrManual ? '用自动识别' : '手动填写地址'}
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      className="text-input"
+                      style={{ width: 150 }}
+                      value={pairIp}
+                      placeholder="手机 IP"
+                      aria-label="手机 IP"
+                      onChange={(e) => setPairIp(e.target.value)}
+                    />
+                    {/* 已配对的手机只需要 IP：配对端口是配对弹窗里那个一次性端口，这里显示只会添乱 */}
+                    {!pairedSameIp && (
+                      <>
+                        <span className="hint">:</span>
+                        <input
+                          className="text-input"
+                          style={{ width: 78 }}
+                          value={pairPort}
+                          placeholder="配对端口"
+                          aria-label="配对端口"
+                          title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
+                          onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
+                        />
+                      </>
+                    )}
+                  </div>
+                  {pairAutoOverridden && (
+                    <button className="link-btn" onClick={restoreAuto}>
+                      恢复自动识别
                     </button>
                   )}
                 </div>
@@ -554,7 +559,7 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
                 {mdnsBroken && (
                   <div className="hint" style={{ marginTop: 6, color: 'var(--red)' }}>
                     当前 adb 不支持 mDNS 发现（{mdns?.message || '未知原因'}），
-                    请用上面的「手动填写地址」，或切到「局域网扫描」
+                    请直接在上面地址栏填写手机 IP 与配对端口，或切到「局域网扫描」
                   </div>
                 )}
 

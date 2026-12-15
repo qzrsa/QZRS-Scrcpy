@@ -1219,18 +1219,6 @@ body.drawer-resizing {
   min-height: 32px;
 }
 
-.pair-addr-auto {
-  font-family: var(--mono);
-  font-size: 13px;
-  color: var(--text);
-  letter-spacing: 0.3px;
-}
-
-.pair-addr-auto--idle {
-  font-family: inherit;
-  color: var(--text-faint);
-}
-
 .link-btn {
   background: none;
   border: none;
