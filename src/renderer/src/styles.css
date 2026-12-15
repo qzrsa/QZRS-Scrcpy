@@ -1266,6 +1266,74 @@ body.drawer-resizing {
   font-family: inherit;
 }
 
+/* 已配对过这台手机：不再要配对码，只显示「连接端口 + 连接」 */
+.pair-paired-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  min-height: 32px;
+}
+
+.pair-paired-text {
+  font-size: 12px;
+  color: var(--green);
+}
+
+.pair-link-box {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+}
+
+.pair-link-box .pair-code-row {
+  margin-top: 6px;
+}
+
+/* 配对成功但连不上：把连接端口框点亮，告诉用户填这里 */
+.pair-link-box--attention {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.16);
+}
+
+.pair-link-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pair-link-head label {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.pair-link-head .hint {
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: right;
+}
+
+.pair-link-input {
+  width: 150px;
+  font-family: var(--mono);
+  font-size: 16px;
+  letter-spacing: 2px;
+  text-align: center;
+}
+
+.pair-link-input::placeholder {
+  font-size: 11px;
+  letter-spacing: 0;
+  font-family: inherit;
+}
+
 .pair-adv {
   margin-top: 12px;
   font-size: 12px;

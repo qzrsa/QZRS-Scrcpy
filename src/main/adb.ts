@@ -837,6 +837,27 @@ export function pairSucceeded(r: AdbShellResult): boolean {
   return /Successfully paired/i.test(`${r.stdout}\n${r.stderr}`)
 }
 
+/**
+ * `adb connect` 是否**真的**连上了。
+ *
+ * ★★ 实测铁律：adb 连接失败时**退出码仍是 0**（2026-12-15 实测：
+ * `adb connect 127.0.0.1:1` → exit=0，stdout=`cannot connect to ... (10061)`）。
+ * 所以绝不能像以前那样用 `r.code === 0` 判成功 —— 那会把「配对成功但连接失败」
+ * 误报成「已连接」，随后自动收起对话框，用户只看到设备列表还是灰的。
+ *
+ * 判定：必须出现 `connected to <地址>` / `already connected to <地址>` 这类成功文案，
+ * 且不能带失败关键词。
+ */
+export function connectSucceeded(r: AdbShellResult): boolean {
+  const out = `${r.stdout}\n${r.stderr}`.toLowerCase()
+  if (
+    /cannot connect to|unable to connect|failed to connect|connect failed|connection refused|timed out|error:/.test(out)
+  ) {
+    return false
+  }
+  return r.code === 0 && /(?:^|\s)(?:already )?connected to\s+\d/i.test(out)
+}
+
 /** adb 的 mDNS 服务名 */
 export const MDNS_WIRELESS = '_adb-tls-connect._tcp'
 export const MDNS_PAIRING = '_adb-tls-pairing._tcp'

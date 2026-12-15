@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LanScanResult, MdnsDiscoveryResult } from '@shared/types'
 import { useApp } from '../store'
-import { effectiveLinkPort, pairAddrReady, pickPairingHint } from '../pairing'
+import {
+  effectiveLinkPort,
+  findLinkFor,
+  forgetPairedIp,
+  pairAddrReady,
+  parsePairedIps,
+  pickPairingHint,
+  rememberPairedIp
+} from '../pairing'
 import { IconClose, IconWifi, IconUsb, IconRefresh, IconLock } from './icons'
 
 /** 顶部三个页签：无线调试（Android 11+，mDNS 自动发现 + 配对码）/ 局域网扫描 / USB 转无线 */
 type Tab = 'wireless' | 'lan' | 'usb'
+
+/** 已配对过的手机 IP 存在哪个 localStorage 键（配对码一次性，已配对的手机只需连接） */
+const PAIRED_IPS_KEY = 'qzrs.pairedIps'
 
 /**
  * 无线连接对话框（v1.7.4 重新整理）。
@@ -44,6 +55,36 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   const [linkPort, setLinkPort] = useState('')
   const [pairBusy, setPairBusy] = useState(false)
   const [pairStatus, setPairStatus] = useState<{ ok: boolean; text: string } | null>(null)
+  /**
+   * 已经配对成功的手机 IP 列表（存 localStorage，重开对话框/重启应用仍在）。
+   * ★ 配对码是**一次性**的（用掉即失效），而「配对成功」和「连上」是两步：
+   *   通道不通 / 连接端口不对时第二步会失败。若还让用户再点一次「配对并连接」，
+   *   就会拿已经用过的配对码去重新配对 → 报「配对码不对或已失效」，把人卡死。
+   *   记住配对的 IP，之后这台手机只做连接，不再重复配对；要重配点「重新配对」。
+   */
+  const [pairedIps, setPairedIps] = useState<string[]>(() => {
+    try {
+      return parsePairedIps(window.localStorage.getItem(PAIRED_IPS_KEY))
+    } catch {
+      return []
+    }
+  })
+  const updatePairedIps = (next: string[]): void => {
+    setPairedIps(next)
+    try {
+      window.localStorage.setItem(PAIRED_IPS_KEY, JSON.stringify(next))
+    } catch {
+      /* 存不了只影响下次打开，本次会话照常 */
+    }
+  }
+  /** 配对成功但连不上时：把「连接端口」行高亮并聚焦（引导用户填手机上的随机端口） */
+  const [portEditing, setPortEditing] = useState(false)
+  const linkInputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (!portEditing) return
+    linkInputRef.current?.focus()
+    linkInputRef.current?.select()
+  }, [portEditing])
 
   // ---- mDNS 自动发现（Android 11+ 无线调试）----
   // 无线调试的端口是随机的（实测 38127），端口扫描扫不到、历史也记不住 —— 只有 mDNS 能发现。
@@ -129,20 +170,31 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   }
 
   // ---- 自动识别出来的地址 / 端口（规则见 ../pairing.ts，有真实单测）----
-  const { pair: pairingTarget, link: linkTarget } = pickPairingHint(mdns)
-  const autoLinkPort = linkTarget ? String(linkTarget.port) : ''
+  const { pair: pairingTarget } = pickPairingHint(mdns)
   // mDNS 不可用 / 没发现配对请求时没东西可自动填 → 直接给输入框
   const mdnsBroken = mdns !== null && !mdns.ok
   const manualEffective = addrManual || mdnsBroken
 
-  const effPairIp = manualEffective ? pairIp.trim() : (pairingTarget?.host ?? '')
+  /** 最近一次配对过的手机 IP：配对弹窗关掉后 mDNS 里就没有 pairingTarget 了，靠它继续连 */
+  const lastPairedIp = pairedIps.length ? pairedIps[pairedIps.length - 1] : ''
+  const effPairIp = manualEffective ? pairIp.trim() : (pairingTarget?.host ?? lastPairedIp)
   const effPairPort = manualEffective ? pairPort.trim() : (pairingTarget ? String(pairingTarget.port) : '')
+  // 连接目标：有配对请求时找它的连接服务；没有（弹窗关了/已配对）就按当前 IP 再找一次
+  const linkTarget = pairingTarget
+    ? findLinkFor(mdns?.connects ?? [], pairingTarget.host, pairingTarget.name)
+    : effPairIp
+      ? findLinkFor(mdns?.connects ?? [], effPairIp)
+      : null
+  const autoLinkPort = linkTarget ? String(linkTarget.port) : ''
   const effLinkPort = effectiveLinkPort(linkPort, linkTarget)
+  /** 这台 IP 已经配对过了 → 按钮变成纯「连接」，不再要配对码 */
+  const pairedSameIp = effPairIp !== '' && pairedIps.includes(effPairIp)
 
   /** 自动 → 手动：把当前自动识别到的值抄进输入框，避免用户重敲 */
   const toggleManualAddr = (): void => {
     if (!addrManual) {
-      if (!pairIp && pairingTarget) setPairIp(pairingTarget.host)
+      const ip0 = pairingTarget?.host ?? lastPairedIp
+      if (!pairIp && ip0) setPairIp(ip0)
       if (!pairPort && pairingTarget) setPairPort(String(pairingTarget.port))
       setAddrManual(true)
     } else {
@@ -151,6 +203,14 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
       setPairPort('')
     }
     setPairStatus(null)
+  }
+
+  /** 「重新配对」：忘掉这台手机的配对记录，重新要配对码（配对码是一次性的，重配必须拿新码） */
+  const rePair = (): void => {
+    updatePairedIps(forgetPairedIp(pairedIps, effPairIp))
+    setPairStatus(null)
+    setPortEditing(false)
+    setLinkPort('')
   }
 
   const switchWireless = async (serial: string): Promise<void> => {
@@ -165,15 +225,14 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   /**
    * 刚配对成功、但还没拿到连接端口时：立刻再查一次 mDNS，看这台手机的
    * `_adb-tls-connect._tcp` 有没有冒出来（配对后手机通常会立刻广播）。
+   * 同 IP 找不到时再按 mDNS 实例名里的 serial 匹配（手机有 LAN + VPN 两条路的情况）。
    */
-  const resolveLinkPort = async (host: string): Promise<string> => {
+  const resolveLinkPort = async (host: string, pairName?: string): Promise<string> => {
     try {
       const r = await window.api.mdnsDevices()
       if (r.ok) {
         setMdns(r)
-        const hit =
-          r.connects.find((c) => c.host === host && c.kind === 'wireless') ??
-          r.connects.find((c) => c.host === host)
+        const hit = findLinkFor(r.connects, host, pairName)
         if (hit) return String(hit.port)
       }
     } catch {
@@ -185,12 +244,26 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   /**
    * 配对 + 连接：先 `adb pair IP:配对端口 6位码` 交换密钥，再用 IP:连接端口 走常规
    * adb connect。两步合成一个按钮，用户不用理解「两个端口」。
+   *
+   * ★ 配对码是一次性的：这台 IP 已配对过（pairedIps）时跳过配对，只做连接，
+   *   否则拿旧码重配只会报「配对码不对或已失效」。
+   *
+   * 手机走 EasyTier / VPN 时 mDNS 拿不到 `_adb-tls-connect._tcp`（组播不过隧道，
+   * 实测单播 mDNS 查询也不回），连接端口无从得知 —— 第二步会失败。失败后改成
+   * 「已配对 ✓，填一下连接端口」的引导（portEditing）。
    */
   const pairAndConnect = async (): Promise<void> => {
     const ip = effPairIp
     const pp = effPairPort
     const code = pairCode.trim()
-    if (!pairAddrReady(ip, pp)) {
+    const alreadyPaired = ip !== '' && pairedIps.includes(ip)
+    if (alreadyPaired) {
+      // 已配对：只要求 IP 合法；配对端口/配对码都不用再要（手机上的配对弹窗早关了）
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+        setPairStatus({ ok: false, text: '没识别到手机 IP：点「手动填写地址」填上手机 IP' })
+        return
+      }
+    } else if (!pairAddrReady(ip, pp)) {
       const ipBad = !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)
       setPairStatus({
         ok: false,
@@ -199,38 +272,50 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
           : '请填写配对端口（手机配对弹窗里 IP 后面的那串数字）'
       })
       return
-    }
-    if (!/^\d{6}$/.test(code)) {
+    } else if (!/^\d{6}$/.test(code)) {
       setPairStatus({ ok: false, text: '配对码是手机弹窗上的 6 位数字' })
       return
     }
     setPairBusy(true)
     setPairStatus(null)
     try {
-      const p = await window.api.pairDevice(`${ip}:${pp}`, code)
-      if (!p.ok) {
-        setPairStatus({ ok: false, text: `配对失败：${p.message || '未知原因'}` })
-        return
+      if (!alreadyPaired) {
+        const p = await window.api.pairDevice(`${ip}:${pp}`, code)
+        if (!p.ok) {
+          setPairStatus({ ok: false, text: `配对失败：${p.message || '未知原因'}` })
+          return
+        }
+        updatePairedIps(rememberPairedIp(pairedIps, ip))
+        setPairCode('')
       }
       // 连接端口：用户手填 > mDNS 自动识别 > 再查一次 mDNS > 5555
+      const manualPort = linkPort.trim()
       let port = effLinkPort
-      if (!linkPort.trim() && !autoLinkPort) port = await resolveLinkPort(ip)
+      if (!manualPort && !autoLinkPort) port = await resolveLinkPort(ip, pairingTarget?.name)
+      const tried: string[] = []
       let target = `${ip}:${port}`
+      tried.push(target)
       let c = await window.api.connectDevice(target)
-      if (!c.ok && port !== '5555') {
-        // 少数机型/传统 tcpip 是 5555，兜一下再报错
+      if (!c.ok && !manualPort && port !== '5555') {
+        // 用户手填了端口就不瞎试；自动识别的端口失败才兜一下传统 tcpip
         target = `${ip}:5555`
+        tried.push(target)
         c = await window.api.connectDevice(target)
       }
       if (!c.ok) {
+        setPortEditing(true)
         setPairStatus({
           ok: false,
-          text: `配对成功，但连接 ${target} 失败（${c.message || '无响应'}）。确认手机「无线调试」还开着，再点一次「配对并连接」即可`
+          text:
+            `${alreadyPaired ? '已配对' : '配对成功 ✓'}，但还没连上（试过 ${tried.join('、')}）。` +
+            `连接端口不是配对端口：看手机「无线调试」页面最上面那行「IP 地址和端口」` +
+            `（端口是 5 位随机数），填到下面「连接端口」里，再点「连接」。`
         })
         return
       }
       setHostPort(target)
-      setPairStatus({ ok: true, text: `配对成功，已连接 ${target}` })
+      setPortEditing(false)
+      setPairStatus({ ok: true, text: `${alreadyPaired ? '已连接' : '配对成功，已连接'} ${target}` })
       setPairCode('')
       void refreshDevices()
       // 让用户看一眼成功结果再自动收起
@@ -290,14 +375,25 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
                   </span>
                   {pairingTarget ? (
                     <span className="pair-pill pair-pill--ok">已识别 {pairingTarget.host}</span>
+                  ) : pairedSameIp ? (
+                    <span className="pair-pill pair-pill--ok">已配对 {effPairIp}</span>
                   ) : (
                     <span className="pair-pill">等待手机弹窗…</span>
                   )}
                 </div>
 
                 <div className="hint pair-steps">
-                  手机：<b>设置 → 开发者选项 → 无线调试 → 使用配对码配对设备</b>
-                  。弹窗打开后这里会自动识别地址，把弹窗上的 6 位配对码填到下面即可。
+                  {pairedSameIp ? (
+                    <>
+                      已配对过这台手机，直接点下面的<b>「连接」</b>即可；连不上就看手机
+                      <b>「无线调试」</b>页面最上面那行「IP 地址和端口」，把 5 位端口填进「连接端口」。
+                    </>
+                  ) : (
+                    <>
+                      手机：<b>设置 → 开发者选项 → 无线调试 → 使用配对码配对设备</b>
+                      。弹窗打开后这里会自动识别地址，把弹窗上的 6 位配对码填到下面即可。
+                    </>
+                  )}
                 </div>
 
                 <div className="pair-addr">
@@ -321,8 +417,12 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
                       />
                     </div>
                   ) : (
-                    <span className={`pair-addr-auto ${pairingTarget ? '' : 'pair-addr-auto--idle'}`}>
-                      {pairingTarget ? `${pairingTarget.host}:${pairingTarget.port}` : '尚未发现配对请求'}
+                    <span className={`pair-addr-auto ${pairingTarget || effPairIp ? '' : 'pair-addr-auto--idle'}`}>
+                      {pairingTarget
+                        ? `${pairingTarget.host}:${pairingTarget.port}`
+                        : effPairIp
+                          ? `${effPairIp}${pairedSameIp ? '（已配对）' : ''}`
+                          : '尚未发现配对请求'}
                     </span>
                   )}
                   {!mdnsBroken && (
@@ -332,40 +432,85 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
                   )}
                 </div>
 
-                <div className="pair-code-row">
-                  <input
-                    className="text-input pair-code-input"
-                    value={pairCode}
-                    placeholder="6 位配对码"
-                    maxLength={6}
-                    inputMode="numeric"
-                    aria-label="6 位配对码"
-                    onChange={(e) => setPairCode(e.target.value.replace(/[^\d]/g, ''))}
-                    onKeyDown={(e) => e.key === 'Enter' && void pairAndConnect()}
-                  />
-                  <button className="btn btn-primary" disabled={pairBusy} onClick={() => void pairAndConnect()}>
-                    <IconWifi width={16} height={16} /> {pairBusy ? '配对中…' : '配对并连接'}
-                  </button>
-                </div>
+                {pairedSameIp ? (
+                  <>
+                    {/* 已配对过：不再要配对码（用过的码无效），只连；连接端口从这里填 */}
+                    <div className="pair-paired-row">
+                      <span className="pair-paired-text">✓ 已配对过这台手机，不用再输配对码</span>
+                      <button className="link-btn" onClick={rePair}>
+                        重新配对
+                      </button>
+                    </div>
+                    <div className={`pair-link-box ${portEditing ? 'pair-link-box--attention' : ''}`}>
+                      <div className="pair-link-head">
+                        <label htmlFor="pair-link-port">连接端口</label>
+                        <span className="hint">
+                          {autoLinkPort
+                            ? `已自动识别 ${autoLinkPort}`
+                            : '未自动识别 → 看手机「无线调试」页顶部'}
+                        </span>
+                      </div>
+                      <div className="pair-code-row">
+                        <input
+                          id="pair-link-port"
+                          ref={linkInputRef}
+                          className="text-input pair-link-input"
+                          value={linkPort}
+                          placeholder={autoLinkPort ? `自动 ${autoLinkPort}` : '手机上的 5 位端口'}
+                          maxLength={5}
+                          inputMode="numeric"
+                          title="「无线调试」页顶上显示的端口（随机）；不是配对弹窗里的端口，也不是固定 5555"
+                          onChange={(e) => setLinkPort(e.target.value.replace(/[^\d]/g, ''))}
+                          onKeyDown={(e) => e.key === 'Enter' && void pairAndConnect()}
+                        />
+                        <button
+                          className="btn btn-primary"
+                          disabled={pairBusy}
+                          onClick={() => void pairAndConnect()}
+                        >
+                          <IconWifi width={16} height={16} /> {pairBusy ? '连接中…' : '连接'}
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="pair-code-row">
+                      <input
+                        className="text-input pair-code-input"
+                        value={pairCode}
+                        placeholder="6 位配对码"
+                        maxLength={6}
+                        inputMode="numeric"
+                        aria-label="6 位配对码"
+                        onChange={(e) => setPairCode(e.target.value.replace(/[^\d]/g, ''))}
+                        onKeyDown={(e) => e.key === 'Enter' && void pairAndConnect()}
+                      />
+                      <button className="btn btn-primary" disabled={pairBusy} onClick={() => void pairAndConnect()}>
+                        <IconWifi width={16} height={16} /> {pairBusy ? '配对中…' : '配对并连接'}
+                      </button>
+                    </div>
 
-                <details className="pair-adv">
-                  <summary>
-                    高级：配对后连接的端口 <b>{effLinkPort}</b>
-                    {autoLinkPort && !linkPort.trim() ? '（自动识别）' : ''}
-                  </summary>
-                  <div className="hint" style={{ marginTop: 6 }}>
-                    配对端口 ≠ 连接端口。连接端口是「无线调试」页顶上那个随机端口，正常情况下这里会自动识别；
-                    识别不到才需要手填。
-                  </div>
-                  <input
-                    className="text-input"
-                    style={{ width: 96, marginTop: 6 }}
-                    value={linkPort || autoLinkPort}
-                    placeholder="端口"
-                    title="「无线调试」页顶上显示的端口（随机）；很多机型 adb tcpip 后固定 5555"
-                    onChange={(e) => setLinkPort(e.target.value.replace(/[^\d]/g, ''))}
-                  />
-                </details>
+                    <details className="pair-adv">
+                      <summary>
+                        高级：配对后连接的端口 <b>{effLinkPort}</b>
+                        {autoLinkPort && !linkPort.trim() ? '（自动识别）' : ''}
+                      </summary>
+                      <div className="hint" style={{ marginTop: 6 }}>
+                        配对端口 ≠ 连接端口。连接端口是「无线调试」页顶上那个随机端口，正常情况下这里会自动识别；
+                        识别不到才需要手填。
+                      </div>
+                      <input
+                        className="text-input"
+                        style={{ width: 96, marginTop: 6 }}
+                        value={linkPort || autoLinkPort}
+                        placeholder="端口"
+                        title="「无线调试」页顶上显示的端口（随机）；很多机型 adb tcpip 后固定 5555"
+                        onChange={(e) => setLinkPort(e.target.value.replace(/[^\d]/g, ''))}
+                      />
+                    </details>
+                  </>
+                )}
 
                 {pairStatus && (
                   <div className={`pair-status ${pairStatus.ok ? 'pair-status--ok' : 'pair-status--bad'}`}>

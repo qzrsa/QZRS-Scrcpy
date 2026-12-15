@@ -3,7 +3,7 @@ import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, basename, dirname } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { AdbClient, deepScanSubnets, fastScanSubnets, groupMdnsServices, normalizeRemotePath, pairSucceeded, parseMdnsServices, physicalSubnets, scanLanAdb } from './adb'
+import { AdbClient, connectSucceeded, deepScanSubnets, fastScanSubnets, groupMdnsServices, normalizeRemotePath, pairSucceeded, parseMdnsServices, physicalSubnets, scanLanAdb } from './adb'
 import { mergeRanges, parseSubnets, subnetPrefixToRange, type IpRange, type ParsedSubnets } from '@shared/subnet'
 import { mergeDeviceHistory, pickReconnectTargets } from './devices'
 import { CoalescingRunner } from './coalesce'
@@ -454,6 +454,52 @@ export function registerIpc(store: Store): AppManager {
 
   function refreshDevices(): Promise<DeviceInfo[]> {
     return deviceRefresher.request()
+  }
+
+  /**
+   * 连接一台 tcpip 设备并**确认它真的上线**（device:connect / device:tcpip 共用）。
+   *
+   * ★★ 两个坑叠在一起：
+   *   1. `adb connect` 失败时退出码仍是 0（实测 10061/10060 都返回 0），只判
+   *      `code === 0` 会把失败当成功上报 → 对话框自动收起，设备列表还是灰的；
+   *   2. 即便输出 `connected to ...`，设备也可能以 `offline` / `unauthorized`
+   *      出现在表里，这时会话照样起不来。
+   * 所以必须「输出文案成功 + 设备表里 state === 'device'」两条都满足才算成功；
+   * 刚连上时状态偶尔延迟几百毫秒，轮询 4 次（约 1.2s）等它稳定。
+   */
+  async function connectAndConfirm(
+    a: AdbClient,
+    hostPort: string,
+    opts: { attempts?: number; gapMs?: number } = {}
+  ): Promise<{ ok: boolean; message: string }> {
+    const attempts = Math.max(1, opts.attempts ?? 1)
+    const gapMs = opts.gapMs ?? 600
+    let lastOut = ''
+    let lastState = ''
+    for (let i = 0; i < attempts; i++) {
+      const r = await a.connect(hostPort)
+      lastOut = `${r.stdout}\n${r.stderr}`.trim()
+      lastState = ''
+      if (connectSucceeded(r)) {
+        for (let k = 0; k < 4; k++) {
+          const hit = (await refreshDevices()).find((d) => d.serial === hostPort)
+          lastState = hit?.state ?? ''
+          if (lastState === 'device') return { ok: true, message: lastOut }
+          await new Promise((resolve) => setTimeout(resolve, 300))
+        }
+      }
+      if (i < attempts - 1) await new Promise((resolve) => setTimeout(resolve, gapMs))
+    }
+    if (lastState === 'unauthorized') {
+      return { ok: false, message: '连接被拒绝：手机还没授权这台电脑（看手机屏幕上的「允许 USB 调试」弹窗）' }
+    }
+    if (lastState === 'offline') {
+      return {
+        ok: false,
+        message: `连接已建立但设备状态是 offline（多半是配对未真正完成/密钥已失效，重新用配对码配对一次）：${lastOut}`
+      }
+    }
+    return { ok: false, message: lastOut || `连接后设备 ${hostPort} 未出现在 adb 设备表中` }
   }
 
   // ---- 历史 tcpip 设备自动重连 ----
@@ -1603,9 +1649,8 @@ export function registerIpc(store: Store): AppManager {
       if (lastLiveStates.get(hostPort) === 'offline') {
         await a.disconnect(hostPort).catch(() => null)
       }
-      const r = await a.connect(hostPort)
-      await refreshDevices()
-      return { ok: r.code === 0 || r.stdout.includes('connected'), message: (r.stdout || r.stderr).trim() }
+      // ★ adb 失败时退出码也是 0 → 交给 connectAndConfirm 看文案 + 设备表真实状态
+      return await connectAndConfirm(a, hostPort)
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
@@ -1705,11 +1750,11 @@ export function registerIpc(store: Store): AppManager {
       if (!ip) return { ok: false, message: '无法获取设备 IP' }
       const r = await a.tcpip(serial, port)
       if (r.code !== 0) return { ok: false, message: r.stdout || r.stderr }
-      // wait a moment then connect
+      // wait a moment then connect（adbd 重启后第一次 connect 常被拒，多试几次）
       await new Promise((res) => setTimeout(res, 1000))
-      const c = await a.connect(`${ip}:${port}`)
-      await refreshDevices()
-      return { ok: c.code === 0 || c.stdout.includes('connected'), message: `${ip}:${port}` }
+      const c = await connectAndConfirm(a, `${ip}:${port}`, { attempts: 3, gapMs: 800 })
+      if (!c.ok) return { ok: false, message: `已切换为无线（${ip}:${port}），但连接失败：${c.message}` }
+      return { ok: true, message: `${ip}:${port}` }
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
