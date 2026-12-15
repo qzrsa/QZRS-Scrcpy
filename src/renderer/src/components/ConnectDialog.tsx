@@ -1,11 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LanScanResult, MdnsDiscoveryResult } from '@shared/types'
 import { useApp } from '../store'
-import { IconClose, IconWifi, IconUsb, IconPhone, IconRefresh } from './icons'
+import { effectiveLinkPort, pairAddrReady, pickPairingHint } from '../pairing'
+import { IconClose, IconWifi, IconUsb, IconRefresh, IconLock } from './icons'
 
+/** 顶部三个页签：无线调试（Android 11+，mDNS 自动发现 + 配对码）/ 局域网扫描 / USB 转无线 */
+type Tab = 'wireless' | 'lan' | 'usb'
+
+/**
+ * 无线连接对话框（v1.7.4 重新整理）。
+ *
+ * 旧版把 6 块内容平铺在一个 440px 的弹窗里（mDNS 列表、折叠的配对向导、地址输入、
+ * 5555 扫描、USB 转无线、已连接无线设备），最关键的「使用配对码配对设备」反而藏在
+ * 「展开配对向导」按钮后面，而且连接端口默认写死 5555 —— Android 11+ 无线调试的
+ * 连接端口是随机的，配对成功也连不上。
+ *
+ * 现在：
+ *   - 三个页签分流，默认停在「无线调试」；
+ *   - 配对卡常驻「无线调试」页签顶部，标题就用手机上的菜单名「使用配对码配对设备」；
+ *   - 地址/端口全部自动识别（mDNS 的 `_adb-tls-pairing._tcp` + `_adb-tls-connect._tcp`），
+ *     用户只需要输 6 位配对码，点一次「配对并连接」；
+ *   - 识别不到才出现「手动填写地址」；连接端口收进「高级」折叠区；
+ *   - 删掉与左侧设备列表重复的「已连接的无线设备」。
+ */
 export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element {
   const { devices, refreshDevices } = useApp()
-  const [hostPort, setHostPort] = useState('192.168.11.111:5555')
+  const [tab, setTab] = useState<Tab>('wireless')
+  const [hostPort, setHostPort] = useState('')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [switching, setSwitching] = useState<string | null>(null)
@@ -13,21 +34,21 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   const [deep, setDeep] = useState(false)
   const [scanned, setScanned] = useState<LanScanResult | null>(null)
 
-  // ---- 无线调试配对（Android 11+）----
-  // 手机「无线调试 → 使用配对码配对设备」会给出 IP:配对端口 + 6 位配对码；配对只交换密钥，
-  // 之后还得用「无线调试」页上的 IP:连接端口 去 connect —— 两个端口都是随机的不一样。
-  const [pairOpen, setPairOpen] = useState(false)
+  // ---- 使用配对码配对设备（Android 11+）----
+  // 手机「无线调试 → 使用配对码配对设备」弹窗里给出 IP:配对端口 + 6 位配对码；
+  // 配对只交换密钥，真正连接要用「无线调试」页上那个**随机端口**（与配对端口不同）。
+  const [addrManual, setAddrManual] = useState(false)
   const [pairIp, setPairIp] = useState('')
   const [pairPort, setPairPort] = useState('')
   const [pairCode, setPairCode] = useState('')
-  const [linkPort, setLinkPort] = useState('5555')
+  const [linkPort, setLinkPort] = useState('')
   const [pairBusy, setPairBusy] = useState(false)
   const [pairStatus, setPairStatus] = useState<{ ok: boolean; text: string } | null>(null)
 
   // ---- mDNS 自动发现（Android 11+ 无线调试）----
   // 无线调试的端口是随机的（实测 38127），端口扫描扫不到、历史也记不住 —— 只有 mDNS 能发现。
   // 对话框打开期间每 2.5s 刷新一次：用户一在手机上点开「使用配对码配对设备」，
-  // 这里就会冒出 `_adb-tls-pairing._tcp`，配对端口可自动填好。
+  // 这里就会冒出 `_adb-tls-pairing._tcp`，配对地址自动填好。
   const [mdns, setMdns] = useState<MdnsDiscoveryResult | null>(null)
   const [mdnsBusy, setMdnsBusy] = useState(false)
   const mdnsRunning = useRef(false)
@@ -52,6 +73,7 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   }, [refreshMdns])
 
   const usbDevices = devices.filter((d) => d.transport !== 'tcpip' && d.state === 'device')
+  const activeTab: Tab = tab === 'usb' && usbDevices.length === 0 ? 'wireless' : tab
 
   /**
    * 扫描局域网内开放 5555 端口的设备。adb tcpip 模式不发 mDNS 广播，只能扫端口。
@@ -67,7 +89,7 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
     if (!r.ok) setMsg(r.message || '扫描失败')
   }, [])
 
-  // 打开对话框时自动扫一次
+  // 打开对话框时自动扫一次（结果在「局域网扫描」页签里，后台跑不打扰）
   useEffect(() => {
     void scan()
   }, [scan])
@@ -91,11 +113,11 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
   }
 
   /** 连接任意 `IP:端口`（无线调试的端口是随机的，不能拼死 5555） */
-  const connectHostPort = async (hostPort: string): Promise<void> => {
+  const connectHostPort = async (target: string): Promise<void> => {
     setBusy(true)
     setMsg(null)
-    const r = await window.api.connectDevice(hostPort)
-    setMsg(r.ok ? `已连接 ${hostPort}` : r.message || '连接失败')
+    const r = await window.api.connectDevice(target)
+    setMsg(r.ok ? `已连接 ${target}` : r.message || '连接失败')
     if (r.ok) void refreshDevices()
     setBusy(false)
   }
@@ -106,14 +128,30 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
     return stripped || host
   }
 
-  const pairingTarget = mdns?.pairings?.[0] ?? null
+  // ---- 自动识别出来的地址 / 端口（规则见 ../pairing.ts，有真实单测）----
+  const { pair: pairingTarget, link: linkTarget } = pickPairingHint(mdns)
+  const autoLinkPort = linkTarget ? String(linkTarget.port) : ''
+  // mDNS 不可用 / 没发现配对请求时没东西可自动填 → 直接给输入框
+  const mdnsBroken = mdns !== null && !mdns.ok
+  const manualEffective = addrManual || mdnsBroken
 
-  // 手机一进入「使用配对码配对设备」弹窗，就把 IP / 配对端口自动填进向导（用户只需输 6 位码）
-  useEffect(() => {
-    if (!pairOpen || !pairingTarget) return
-    setPairIp((v) => v || pairingTarget.host)
-    setPairPort((v) => v || String(pairingTarget.port))
-  }, [pairOpen, pairingTarget?.host, pairingTarget?.port])
+  const effPairIp = manualEffective ? pairIp.trim() : (pairingTarget?.host ?? '')
+  const effPairPort = manualEffective ? pairPort.trim() : (pairingTarget ? String(pairingTarget.port) : '')
+  const effLinkPort = effectiveLinkPort(linkPort, linkTarget)
+
+  /** 自动 → 手动：把当前自动识别到的值抄进输入框，避免用户重敲 */
+  const toggleManualAddr = (): void => {
+    if (!addrManual) {
+      if (!pairIp && pairingTarget) setPairIp(pairingTarget.host)
+      if (!pairPort && pairingTarget) setPairPort(String(pairingTarget.port))
+      setAddrManual(true)
+    } else {
+      setAddrManual(false)
+      setPairIp('')
+      setPairPort('')
+    }
+    setPairStatus(null)
+  }
 
   const switchWireless = async (serial: string): Promise<void> => {
     setSwitching(serial)
@@ -124,66 +162,79 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
     setSwitching(null)
   }
 
-  /** 展开配对向导时，把已填地址里的 IP 带过去（避免同一个 IP 让用户敲两遍） */
-  const togglePair = (): void => {
-    setPairOpen((open) => {
-      if (!open && !pairIp) {
-        const ip = hostPort.trim().split(':')[0]
-        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) setPairIp(ip)
+  /**
+   * 刚配对成功、但还没拿到连接端口时：立刻再查一次 mDNS，看这台手机的
+   * `_adb-tls-connect._tcp` 有没有冒出来（配对后手机通常会立刻广播）。
+   */
+  const resolveLinkPort = async (host: string): Promise<string> => {
+    try {
+      const r = await window.api.mdnsDevices()
+      if (r.ok) {
+        setMdns(r)
+        const hit =
+          r.connects.find((c) => c.host === host && c.kind === 'wireless') ??
+          r.connects.find((c) => c.host === host)
+        if (hit) return String(hit.port)
       }
-      return !open
-    })
-    setPairStatus(null)
+    } catch {
+      /* 查不到就走 5555 兜底 */
+    }
+    return '5555'
   }
 
   /**
-   * 配对 + 连接：先 `adb pair IP:配对端口 配对码` 交换密钥，成功后再用
-   * IP:连接端口 走常规 adb connect。两步合成一个按钮，用户不用理解"两个端口"。
+   * 配对 + 连接：先 `adb pair IP:配对端口 6位码` 交换密钥，再用 IP:连接端口 走常规
+   * adb connect。两步合成一个按钮，用户不用理解「两个端口」。
    */
   const pairAndConnect = async (): Promise<void> => {
-    const ip = pairIp.trim()
-    const pp = pairPort.trim()
-    const lp = linkPort.trim() || '5555'
-    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
-      setPairStatus({ ok: false, text: '请先填写手机 IP（无线调试页上显示的那个地址）' })
+    const ip = effPairIp
+    const pp = effPairPort
+    const code = pairCode.trim()
+    if (!pairAddrReady(ip, pp)) {
+      const ipBad = !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)
+      setPairStatus({
+        ok: false,
+        text: ipBad
+          ? '没识别到手机 IP：先在手机上点开「使用配对码配对设备」，或点「手动填写地址」'
+          : '请填写配对端口（手机配对弹窗里 IP 后面的那串数字）'
+      })
       return
     }
-    if (!/^\d{1,5}$/.test(pp)) {
-      setPairStatus({ ok: false, text: '请填写配对端口（使用配对码配对设备弹窗里 IP 后面的端口）' })
-      return
-    }
-    if (!/^\d{6}$/.test(pairCode.trim())) {
-      setPairStatus({ ok: false, text: '配对码是手机屏幕上的 6 位数字' })
-      return
-    }
-    if (!/^\d{1,5}$/.test(lp)) {
-      setPairStatus({ ok: false, text: '连接端口填错了（通常是 5555，或者无线调试页上的端口）' })
+    if (!/^\d{6}$/.test(code)) {
+      setPairStatus({ ok: false, text: '配对码是手机弹窗上的 6 位数字' })
       return
     }
     setPairBusy(true)
     setPairStatus(null)
-    const target = `${ip}:${lp}`
     try {
-      const p = await window.api.pairDevice(`${ip}:${pp}`, pairCode.trim())
+      const p = await window.api.pairDevice(`${ip}:${pp}`, code)
       if (!p.ok) {
         setPairStatus({ ok: false, text: `配对失败：${p.message || '未知原因'}` })
         return
       }
-      const c = await window.api.connectDevice(target)
+      // 连接端口：用户手填 > mDNS 自动识别 > 再查一次 mDNS > 5555
+      let port = effLinkPort
+      if (!linkPort.trim() && !autoLinkPort) port = await resolveLinkPort(ip)
+      let target = `${ip}:${port}`
+      let c = await window.api.connectDevice(target)
+      if (!c.ok && port !== '5555') {
+        // 少数机型/传统 tcpip 是 5555，兜一下再报错
+        target = `${ip}:5555`
+        c = await window.api.connectDevice(target)
+      }
       if (!c.ok) {
         setPairStatus({
           ok: false,
-          text: `配对成功，但连接 ${target} 失败（${c.message || '无响应'}）。连接端口可能不是 ${lp}，去「无线调试」页看当前端口`
+          text: `配对成功，但连接 ${target} 失败（${c.message || '无响应'}）。确认手机「无线调试」还开着，再点一次「配对并连接」即可`
         })
         return
       }
       setHostPort(target)
       setPairStatus({ ok: true, text: `配对成功，已连接 ${target}` })
       setPairCode('')
-      // 清掉自动填入的地址：下一台手机进入配对弹窗时会重新自动填
-      setPairIp('')
-      setPairPort('')
       void refreshDevices()
+      // 让用户看一眼成功结果再自动收起
+      window.setTimeout(onClose, 1100)
     } finally {
       setPairBusy(false)
     }
@@ -191,295 +242,331 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal connect-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>无线连接</h2>
           <button className="icon-btn" onClick={onClose}>
             <IconClose width={18} height={18} />
           </button>
         </div>
-        <div className="modal-body">
-          <div className="field">
-            <div className="row between">
-              <label style={{ marginBottom: 0 }}>无线调试设备（mDNS 自动发现）</label>
-              <button className="btn btn-ghost btn-sm" disabled={mdnsBusy} onClick={() => void refreshMdns()}>
-                <IconRefresh width={14} height={14} className={mdnsBusy ? 'spin' : undefined} />
-                {mdnsBusy ? '发现中…' : '刷新'}
-              </button>
-            </div>
 
-            {mdns && !mdns.ok && (
-              <div className="hint" style={{ marginTop: 6, color: 'var(--red, #e74c3c)' }}>
-                当前 adb 不支持 mDNS 发现（{mdns.message || '未知原因'}），下面的端口扫描仍可用
-              </div>
-            )}
+        <div className="modal-tabs" role="tablist">
+          <button
+            className={`modal-tab ${activeTab === 'wireless' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={activeTab === 'wireless'}
+            onClick={() => setTab('wireless')}
+          >
+            无线调试
+          </button>
+          <button
+            className={`modal-tab ${activeTab === 'lan' ? 'active' : ''}`}
+            role="tab"
+            aria-selected={activeTab === 'lan'}
+            onClick={() => setTab('lan')}
+          >
+            局域网扫描
+          </button>
+          {usbDevices.length > 0 && (
+            <button
+              className={`modal-tab ${activeTab === 'usb' ? 'active' : ''}`}
+              role="tab"
+              aria-selected={activeTab === 'usb'}
+              onClick={() => setTab('usb')}
+            >
+              USB 转无线
+            </button>
+          )}
+        </div>
 
-            {mdns?.ok && mdns.connects.length === 0 && (
-              <div className="hint" style={{ marginTop: 6 }}>
-                没发现正在广播的设备。手机需为 Android 11+ 并打开<b>无线调试</b>；
-                首次连接请点下面的「展开配对向导」。
-              </div>
-            )}
-
-            {mdns?.ok &&
-              mdns.connects.map((s) => {
-                const target = `${s.host}:${s.port}`
-                const connected = devices.some((d) => d.serial === target)
-                return (
-                  <div
-                    key={target}
-                    className="row between"
-                    style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}
-                  >
-                    <span className="device-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <IconWifi width={14} height={14} /> {mdnsLabel(s.name, s.host)}
-                      <span className="hint">{target}</span>
-                      <span
-                        className="hint"
-                        title={
-                          s.kind === 'wireless'
-                            ? '无线调试的随机端口（端口扫描扫不到，只有 mDNS 能发现）'
-                            : '传统 adb tcpip（5555）'
-                        }
-                        style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '0 4px' }}
-                      >
-                        {s.kind === 'wireless' ? '无线调试' : 'tcpip'}
-                      </span>
-                    </span>
-                    {connected ? (
-                      <span className="hint" style={{ color: 'var(--green)' }}>
-                        已连接
-                      </span>
-                    ) : (
-                      <button
-                        className="btn btn-ghost btn-sm"
-                        disabled={busy}
-                        onClick={() => void connectHostPort(target)}
-                      >
-                        连接
-                      </button>
-                    )}
-                  </div>
-                )
-              })}
-
-            {pairingTarget && (
-              <div className="hint" style={{ marginTop: 8, color: 'var(--green)' }}>
-                检测到配对请求 {pairingTarget.host}:{pairingTarget.port}
-                {pairOpen ? '，已自动填入配对向导（只需输手机上那 6 位配对码）' : '，点「展开配对向导」即可自动填入'}
-              </div>
-            )}
-          </div>
-
-          <div className="field">
-            <div className="row between">
-              <label style={{ marginBottom: 0 }}>无线调试配对（首次连接用，Android 11+）</label>
-              <button className="btn btn-ghost btn-sm" onClick={togglePair}>
-                {pairOpen ? '收起' : '展开配对向导'}
-              </button>
-            </div>
-
-            {pairOpen && (
-              <div
-                style={{
-                  marginTop: 8,
-                  paddingTop: 8,
-                  // 底部留白：状态行紧贴下一个 field 的 label 会黏在一起（截图实测）
-                  paddingBottom: 10,
-                  borderTop: '1px solid var(--border)'
-                }}
-              >
-                <div className="hint" style={{ marginBottom: 8 }}>
-                  手机：<b>设置 → 开发者选项 → 无线调试 → 使用配对码配对设备</b>，
-                  弹窗里会给出「IP:端口」和 6 位配对码。配对只需做一次，之后直接点上面的「连接」。
+        <div className="modal-body connect-body">
+          {/* ================= 无线调试 ================= */}
+          {activeTab === 'wireless' && (
+            <>
+              <div className="pair-card">
+                <div className="pair-card-head">
+                  <span className="pair-card-title">
+                    <IconLock width={15} height={15} /> 使用配对码配对设备
+                  </span>
+                  {pairingTarget ? (
+                    <span className="pair-pill pair-pill--ok">已识别 {pairingTarget.host}</span>
+                  ) : (
+                    <span className="pair-pill">等待手机弹窗…</span>
+                  )}
                 </div>
 
-                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <div className="hint pair-steps">
+                  手机：<b>设置 → 开发者选项 → 无线调试 → 使用配对码配对设备</b>
+                  。弹窗打开后这里会自动识别地址，把弹窗上的 6 位配对码填到下面即可。
+                </div>
+
+                <div className="pair-addr">
+                  {manualEffective ? (
+                    <div className="row" style={{ gap: 6 }}>
+                      <input
+                        className="text-input"
+                        style={{ width: 150 }}
+                        value={pairIp}
+                        placeholder="手机 IP"
+                        onChange={(e) => setPairIp(e.target.value)}
+                      />
+                      <span className="hint">:</span>
+                      <input
+                        className="text-input"
+                        style={{ width: 78 }}
+                        value={pairPort}
+                        placeholder="配对端口"
+                        title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
+                        onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
+                      />
+                    </div>
+                  ) : (
+                    <span className={`pair-addr-auto ${pairingTarget ? '' : 'pair-addr-auto--idle'}`}>
+                      {pairingTarget ? `${pairingTarget.host}:${pairingTarget.port}` : '尚未发现配对请求'}
+                    </span>
+                  )}
+                  {!mdnsBroken && (
+                    <button className="link-btn" onClick={toggleManualAddr}>
+                      {addrManual ? '用自动识别' : '手动填写地址'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="pair-code-row">
                   <input
-                    className="text-input"
-                    style={{ width: 150 }}
-                    value={pairIp}
-                    placeholder="手机 IP"
-                    onChange={(e) => setPairIp(e.target.value)}
-                  />
-                  <span className="hint">:</span>
-                  <input
-                    className="text-input"
-                    style={{ width: 78 }}
-                    value={pairPort}
-                    placeholder="配对端口"
-                    title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
-                    onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
-                  />
-                  <input
-                    className="text-input"
-                    style={{ width: 96 }}
+                    className="text-input pair-code-input"
                     value={pairCode}
-                    placeholder="配对码"
+                    placeholder="6 位配对码"
                     maxLength={6}
                     inputMode="numeric"
+                    aria-label="6 位配对码"
                     onChange={(e) => setPairCode(e.target.value.replace(/[^\d]/g, ''))}
                     onKeyDown={(e) => e.key === 'Enter' && void pairAndConnect()}
-                  />
-                </div>
-
-                <div className="row" style={{ gap: 6, marginTop: 8 }}>
-                  <span className="hint" style={{ whiteSpace: 'nowrap' }}>
-                    配对后连接端口
-                  </span>
-                  <input
-                    className="text-input"
-                    style={{ width: 78 }}
-                    value={linkPort}
-                    title="「无线调试」页顶上显示的端口（随机）；很多机型 adb tcpip 后固定 5555"
-                    onChange={(e) => setLinkPort(e.target.value.replace(/[^\d]/g, ''))}
                   />
                   <button className="btn btn-primary" disabled={pairBusy} onClick={() => void pairAndConnect()}>
                     <IconWifi width={16} height={16} /> {pairBusy ? '配对中…' : '配对并连接'}
                   </button>
                 </div>
 
+                <details className="pair-adv">
+                  <summary>
+                    高级：配对后连接的端口 <b>{effLinkPort}</b>
+                    {autoLinkPort && !linkPort.trim() ? '（自动识别）' : ''}
+                  </summary>
+                  <div className="hint" style={{ marginTop: 6 }}>
+                    配对端口 ≠ 连接端口。连接端口是「无线调试」页顶上那个随机端口，正常情况下这里会自动识别；
+                    识别不到才需要手填。
+                  </div>
+                  <input
+                    className="text-input"
+                    style={{ width: 96, marginTop: 6 }}
+                    value={linkPort || autoLinkPort}
+                    placeholder="端口"
+                    title="「无线调试」页顶上显示的端口（随机）；很多机型 adb tcpip 后固定 5555"
+                    onChange={(e) => setLinkPort(e.target.value.replace(/[^\d]/g, ''))}
+                  />
+                </details>
+
                 {pairStatus && (
-                  <div
-                    className="hint"
-                    style={{ marginTop: 8, color: pairStatus.ok ? 'var(--green)' : 'var(--red, #e74c3c)' }}
-                  >
+                  <div className={`pair-status ${pairStatus.ok ? 'pair-status--ok' : 'pair-status--bad'}`}>
                     {pairStatus.text}
                   </div>
                 )}
               </div>
-            )}
-          </div>
 
-          <div className="field">
-            <label>设备地址（IP:端口）</label>
-            <div className="row">
-              <input
-                className="text-input"
-                value={hostPort}
-                placeholder="例如 192.168.11.111:5555"
-                onChange={(e) => setHostPort(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void connect()}
-              />
-              <button className="btn btn-primary" disabled={busy} onClick={() => void connect()}>
-                <IconWifi width={16} height={16} /> 连接
-              </button>
-            </div>
-            <div className="hint">需设备与电脑在同一网络，且已开启无线调试（adb tcpip 5555）</div>
-          </div>
-
-          <div className="field">
-            <div className="row between">
-              <label style={{ marginBottom: 0 }}>局域网设备（扫描 5555 端口）</label>
-              <div className="row" style={{ gap: 6 }}>
-                <button className="btn btn-ghost btn-sm" disabled={scanning} onClick={() => void scan(false)}>
-                  <IconRefresh width={14} height={14} className={scanning && !deep ? 'spin' : undefined} />
-                  {scanning && !deep ? '扫描中…' : '重新扫描'}
-                </button>
-                <button
-                  className="btn btn-ghost btn-sm"
-                  disabled={scanning}
-                  title="额外扫描 VMware / VPN 等虚拟网卡网段，以及设置里手填的「额外扫描网段」（回环 127.0.0.1 两种模式都会扫），覆盖更全但耗时更长"
-                  onClick={() => void scan(true)}
-                >
-                  <IconRefresh width={14} height={14} className={scanning && deep ? 'spin' : undefined} />
-                  {scanning && deep ? '深度扫描中…' : '深度扫描'}
-                </button>
-              </div>
-            </div>
-
-            {scanning && (
-              <div className="hint" style={{ marginTop: 6 }}>
-                正在{deep ? '深度' : ''}扫描（
-                {deep ? '全部网卡网段 + 手填的额外网段 + 127.0.0.1' : '仅物理网卡网段 + 127.0.0.1'}），请稍候…
-              </div>
-            )}
-
-            {!scanning && scanned?.ok && scanned.ips.length === 0 && (
-              <div className="hint" style={{ marginTop: 6 }}>
-                未发现设备。确认已开启无线调试（adb tcpip 5555）且同网段；
-                跨 VLAN 时在<b>设置 → 额外扫描网段</b>里手动填写。
-              </div>
-            )}
-
-            {/* settings.json 被手改坏的情况：明确报出来，避免"少扫了一段"却看不出来 */}
-            {!scanning && scanned?.ok && scanned.extraErrors.length > 0 && (
-              <div className="hint" style={{ marginTop: 6, color: 'var(--red, #e74c3c)' }}>
-                设置里的额外扫描网段有 {scanned.extraErrors.length} 条无法解析，已跳过：
-                {scanned.extraErrors.map((e) => `${e.raw}（${e.message}）`).join('；')}
-              </div>
-            )}
-
-            {!scanning && scanned?.ok && scanned.ips.length > 0 && (
-              <div style={{ marginTop: 6 }}>
-                <div className="hint" style={{ marginBottom: 4 }}>
-                  已扫描 {scanned.subnets.length ? scanned.subnets.join('、') : '局域网'}
-                  ，发现 {scanned.ips.length} 台
+              <div className="field">
+                <div className="row between">
+                  <label style={{ marginBottom: 0 }}>已发现的无线设备</label>
+                  <button className="btn btn-ghost btn-sm" disabled={mdnsBusy} onClick={() => void refreshMdns()}>
+                    <IconRefresh width={14} height={14} className={mdnsBusy ? 'spin' : undefined} />
+                    {mdnsBusy ? '发现中…' : '刷新'}
+                  </button>
                 </div>
-                {scanned.ips.map((ip) => {
-                  const connected = devices.some((d) => d.serial.startsWith(ip))
-                  return (
-                    <div
-                      key={ip}
-                      className="row between"
-                      style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}
-                    >
-                      <span className="device-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <IconWifi width={14} height={14} /> {ip}:5555
-                        {ip.startsWith('127.') && (
-                          <span
-                            className="hint"
-                            title="本机回环地址：来自端口转发 / 内网穿透 / 本机模拟器，不是局域网设备"
-                            style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '0 4px' }}
-                          >
-                            本机
-                          </span>
-                        )}
-                      </span>
-                      {connected ? (
-                        <span className="hint" style={{ color: 'var(--green)' }}>已连接</span>
-                      ) : (
-                        <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void connectIp(ip)}>
-                          连接
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
 
-          {usbDevices.length > 0 && (
+                {mdnsBroken && (
+                  <div className="hint" style={{ marginTop: 6, color: 'var(--red)' }}>
+                    当前 adb 不支持 mDNS 发现（{mdns?.message || '未知原因'}），
+                    请用上面的「手动填写地址」，或切到「局域网扫描」
+                  </div>
+                )}
+
+                {mdns?.ok && mdns.connects.length === 0 && (
+                  <div className="hint" style={{ marginTop: 6 }}>
+                    没发现正在广播的设备。手机需为 Android 11+ 并打开<b>无线调试</b>；
+                    首次连接用上面的「使用配对码配对设备」。
+                  </div>
+                )}
+
+                {mdns?.ok &&
+                  mdns.connects.map((s) => {
+                    const target = `${s.host}:${s.port}`
+                    const connected = devices.some((d) => d.serial === target)
+                    return (
+                      <div key={target} className="connect-row">
+                        <span className="connect-row-main">
+                          <IconWifi width={14} height={14} /> {mdnsLabel(s.name, s.host)}
+                          <span className="hint">{target}</span>
+                          <span
+                            className="connect-badge"
+                            title={
+                              s.kind === 'wireless'
+                                ? '无线调试的随机端口（端口扫描扫不到，只有 mDNS 能发现）'
+                                : '传统 adb tcpip（5555）'
+                            }
+                          >
+                            {s.kind === 'wireless' ? '无线调试' : 'tcpip'}
+                          </span>
+                        </span>
+                        {connected ? (
+                          <span className="hint" style={{ color: 'var(--green)' }}>
+                            已连接
+                          </span>
+                        ) : (
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            disabled={busy}
+                            onClick={() => void connectHostPort(target)}
+                          >
+                            连接
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+              </div>
+            </>
+          )}
+
+          {/* ================= 局域网扫描 ================= */}
+          {activeTab === 'lan' && (
+            <>
+              <div className="field">
+                <div className="row between">
+                  <label style={{ marginBottom: 0 }}>扫描局域网 5555 端口</label>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button className="btn btn-ghost btn-sm" disabled={scanning} onClick={() => void scan(false)}>
+                      <IconRefresh width={14} height={14} className={scanning && !deep ? 'spin' : undefined} />
+                      {scanning && !deep ? '扫描中…' : '重新扫描'}
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={scanning}
+                      title="额外扫描 VMware / VPN 等虚拟网卡网段，以及设置里手填的「额外扫描网段」（回环 127.0.0.1 两种模式都会扫），覆盖更全但耗时更长"
+                      onClick={() => void scan(true)}
+                    >
+                      <IconRefresh width={14} height={14} className={scanning && deep ? 'spin' : undefined} />
+                      {scanning && deep ? '深度扫描中…' : '深度扫描'}
+                    </button>
+                  </div>
+                </div>
+
+                {scanning && (
+                  <div className="hint" style={{ marginTop: 6 }}>
+                    正在{deep ? '深度' : ''}扫描（
+                    {deep ? '全部网卡网段 + 手填的额外网段 + 127.0.0.1' : '仅物理网卡网段 + 127.0.0.1'}），请稍候…
+                  </div>
+                )}
+
+                {!scanning && scanned?.ok && scanned.ips.length === 0 && (
+                  <div className="hint" style={{ marginTop: 6 }}>
+                    未发现设备。确认已开启无线调试（adb tcpip 5555）且同网段；
+                    跨 VLAN 时在<b>设置 → 额外扫描网段</b>里手动填写。
+                  </div>
+                )}
+
+                {/* settings.json 被手改坏的情况：明确报出来，避免"少扫了一段"却看不出来 */}
+                {!scanning && scanned?.ok && scanned.extraErrors.length > 0 && (
+                  <div className="hint" style={{ marginTop: 6, color: 'var(--red)' }}>
+                    设置里的额外扫描网段有 {scanned.extraErrors.length} 条无法解析，已跳过：
+                    {scanned.extraErrors.map((e) => `${e.raw}（${e.message}）`).join('；')}
+                  </div>
+                )}
+
+                {!scanning && scanned?.ok && scanned.ips.length > 0 && (
+                  <div style={{ marginTop: 6 }}>
+                    <div className="hint" style={{ marginBottom: 4 }}>
+                      已扫描 {scanned.subnets.length ? scanned.subnets.join('、') : '局域网'}
+                      ，发现 {scanned.ips.length} 台
+                    </div>
+                    {scanned.ips.map((ip) => {
+                      const connected = devices.some((d) => d.serial.startsWith(ip))
+                      return (
+                        <div key={ip} className="connect-row">
+                          <span className="connect-row-main">
+                            <IconWifi width={14} height={14} /> {ip}:5555
+                            {ip.startsWith('127.') && (
+                              <span
+                                className="connect-badge"
+                                title="本机回环地址：来自端口转发 / 内网穿透 / 本机模拟器，不是局域网设备"
+                              >
+                                本机
+                              </span>
+                            )}
+                          </span>
+                          {connected ? (
+                            <span className="hint" style={{ color: 'var(--green)' }}>
+                              已连接
+                            </span>
+                          ) : (
+                            <button
+                              className="btn btn-ghost btn-sm"
+                              disabled={busy}
+                              onClick={() => void connectIp(ip)}
+                            >
+                              连接
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="field">
+                <label>手动输入地址</label>
+                <div className="row">
+                  <input
+                    className="text-input"
+                    value={hostPort}
+                    placeholder="例如 192.168.1.100:5555"
+                    onChange={(e) => setHostPort(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && void connect()}
+                  />
+                  <button className="btn btn-primary" disabled={busy} onClick={() => void connect()}>
+                    <IconWifi width={16} height={16} /> 连接
+                  </button>
+                </div>
+                <div className="hint">传统 adb tcpip（默认 5555）或已知端口时用；无线调试的随机端口请用「无线调试」页签。</div>
+              </div>
+            </>
+          )}
+
+          {/* ================= USB 转无线 ================= */}
+          {activeTab === 'usb' && (
             <div className="field">
               <label>USB 设备切换为无线</label>
               {usbDevices.map((d) => (
-                <div key={d.serial} className="row between" style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
-                  <span className="device-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div key={d.serial} className="connect-row">
+                  <span className="connect-row-main">
                     <IconUsb width={14} height={14} /> {d.model || d.serial}
                   </span>
-                  <button className="btn btn-ghost btn-sm" disabled={switching === d.serial} onClick={() => void switchWireless(d.serial)}>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    disabled={switching === d.serial}
+                    onClick={() => void switchWireless(d.serial)}
+                  >
                     {switching === d.serial ? '切换中…' : '切换无线'}
                   </button>
                 </div>
               ))}
+              <div className="hint" style={{ marginTop: 8 }}>
+                切换后手机会在 5555 端口监听，回到「局域网扫描」里连接即可。
+              </div>
             </div>
           )}
 
-          {devices.filter((d) => d.transport === 'tcpip').length > 0 && (
-            <div className="field">
-              <label>已连接的无线设备</label>
-              {devices
-                .filter((d) => d.transport === 'tcpip')
-                .map((d) => (
-                  <div key={d.serial} className="row" style={{ padding: '4px 0', color: 'var(--text-dim)' }}>
-                    <IconPhone width={14} height={14} /> {d.serial}
-                  </div>
-                ))}
-            </div>
-          )}
-
-          {msg && <div className="hint" style={{ marginTop: 8 }}>{msg}</div>}
+          {msg && <div className="hint connect-msg">{msg}</div>}
         </div>
       </div>
     </div>
