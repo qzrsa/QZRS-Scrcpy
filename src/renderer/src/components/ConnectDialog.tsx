@@ -295,14 +295,32 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
       const tried: string[] = []
       let target = `${ip}:${port}`
       tried.push(target)
+      /** 手机在 TLS 握手时明确拒绝了这台电脑的密钥（adb 只回 `failed to connect to`，不带原因） */
+      let certRejected = false
+      const isCertReject = (m?: string): boolean => /failed to connect to/i.test(m || '')
       let c = await window.api.connectDevice(target)
+      if (!c.ok && isCertReject(c.message)) certRejected = true
       if (!c.ok && !manualPort && port !== '5555') {
         // 用户手填了端口就不瞎试；自动识别的端口失败才兜一下传统 tcpip
         target = `${ip}:5555`
         tried.push(target)
         c = await window.api.connectDevice(target)
+        if (!c.ok && isCertReject(c.message)) certRejected = true
       }
       if (!c.ok) {
+        if (certRejected) {
+          // 端口是通的、TCP 也连上了，但手机回 TLS alert certificate_unknown：
+          // 「已配对的设备」里那条记录对不上本机密钥（安卓侧配对残留/密钥变更）→ 只能重配
+          setPortEditing(false)
+          setPairStatus({
+            ok: false,
+            text:
+              `端口没问题（试过 ${tried.join('、')} 都连到了手机），但手机拒绝了这台电脑的 ADB 密钥` +
+              `（配对记录失效）。请到手机「无线调试 → 已配对的设备」点这台电脑右边的齿轮 → 取消配对，` +
+              `回来后点「重新配对」，用手机上新的 6 位配对码再配一次。`
+          })
+          return
+        }
         setPortEditing(true)
         setPairStatus({
           ok: false,
@@ -406,15 +424,20 @@ export function ConnectDialog({ onClose }: { onClose: () => void }): JSX.Element
                         placeholder="手机 IP"
                         onChange={(e) => setPairIp(e.target.value)}
                       />
-                      <span className="hint">:</span>
-                      <input
-                        className="text-input"
-                        style={{ width: 78 }}
-                        value={pairPort}
-                        placeholder="配对端口"
-                        title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
-                        onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
-                      />
+                      {/* 已配对的手机只需要 IP：配对端口是配对弹窗里那个一次性端口，这里显示只会添乱 */}
+                      {!pairedSameIp && (
+                        <>
+                          <span className="hint">:</span>
+                          <input
+                            className="text-input"
+                            style={{ width: 78 }}
+                            value={pairPort}
+                            placeholder="配对端口"
+                            title="「使用配对码配对设备」弹窗里 IP 后面的端口（随机，每次都不一样）"
+                            onChange={(e) => setPairPort(e.target.value.replace(/[^\d]/g, ''))}
+                          />
+                        </>
+                      )}
                     </div>
                   ) : (
                     <span className={`pair-addr-auto ${pairingTarget || effPairIp ? '' : 'pair-addr-auto--idle'}`}>
