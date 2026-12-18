@@ -112,19 +112,21 @@ await key('BACK')
 
 ## API 参考
 
-### `tap(x, y, duration?)` — 点按
+### `tap(x, y, duration?, id?)` — 点按
 
 ```js
 await tap(540, 1200)        // 普通点击（按下约 60ms 后抬起）
 await tap(540, 1200, 800)   // 长按 800ms
+await tap(600, 300, 60, 2)  // 用 2 号手指点（多指并行，见下文「多指」）
 ```
 
-### `swipe(x1, y1, x2, y2, duration?)` — 滑动
+### `swipe(x1, y1, x2, y2, duration?, id?)` — 滑动
 
 ```js
 await swipe(540, 1500, 540, 800)         // 从下往上滑，默认 300ms
 await swipe(540, 1500, 540, 800, 80)     // 快速甩动（快扫）
 await swipe(100, 100, 100, 2000, 2000)   // 慢慢拖动 2 秒（拖进度条）
+await swipe(300, 1500, 700, 1500, 300, 3) // 用 3 号手指滑（多指并行）
 ```
 
 内部按约 16ms 一步插值 MOVE 事件，快扫、慢拖都能被 App 正确识别。`duration` 最小 30ms、最大 60 秒。
@@ -163,10 +165,11 @@ await key('E', 0, 4096)    // 第三个参数是 metastate：4096 = CTRL（Ctrl+
 
 > 常用 metastate 值：`4096`=Ctrl、`1`=Menu(Alt)、`2`=Shift、`65536`=Meta。组合写法如 `key('A', 0, 4096)` = Ctrl+A（是否生效取决于 App 自己处理）。
 
-### `stick(xc, yc, xd, yd, holdMs)` — 推摇杆（推荐）
+### `stick(xc, yc, xd, yd, holdMs, id?)` — 推摇杆（推荐）
 
 ```js
 await stick(540, 1200, 430, 1000, 800)   // 按在中心(540,1200) → 推到左上 → 推住 0.8 秒 → 抬起
+await stick(640, 1100, 540, 990, 3000, 1) // 用 1 号手指推（可与另一根手指的 tap 并行，见「多指并行」）
 ```
 
 四个点必须都对，少一个游戏就没反应：
@@ -181,7 +184,7 @@ await stick(540, 1200, 430, 1000, 800)   // 按在中心(540,1200) → 推到左
 `holdMs` 默认 0（只推一下方向点），单位毫秒，最大 60000。时序与键位映射里的 WASD 摇杆完全一致，
 所以**录制出来的摇杆就是一行 `stick(...)`**，回放不用挂方案、换设备也能跑。
 
-### `touchDown(x, y)` / `touchMove(x, y)` / `touchUp()` — 低层手指控制
+### `touchDown(x, y, id?)` / `touchMove(x, y, id?)` / `touchUp(id?)` — 低层手指控制
 
 `stick` 表达不了的组合才用这三个（比如推一半停住、换方向、拉住不放等自定义轨迹）。
 一般摇杆直接用 `stick()` 就够了 —— 手写这套要自己补齐「跨帧」和「持续 MOVE」，很容易踩坑。
@@ -196,6 +199,31 @@ await touchUp()              // 抬起
 - 没 `touchDown` 就 `touchMove`、或者重复 `touchDown` 都会报错提示。
 - `touchUp` 是幂等的，没按着时调用不报错，可以放心写在收尾里。
 - **脚本报错 / 被停止 / 忘了写 `touchUp`，引擎都会自动抬手**，不会把手指永久按在屏幕上。
+
+### 多指并行（`tap / swipe / stick / touchDown / touchMove / touchUp` 共同的末参 `id`）
+
+以上触控 API 都可选传一个 `id`（`0~63` 的整数；不传 = 默认手指）指定用哪根手指。
+不同 `id` 互不干扰，可以把多个 API 不 `await` 地同时跑，用来做「按住开火 + 连跳」「按住摇杆 + 翻滚」这类双指操作：
+
+```js
+// 手指 1 按住开火键不动，手指 2 每 0.7 秒跳一次，持续 7 秒
+await touchDown(930, 560, 1)
+for (let i = 0; i < 10; i++) {
+  await tap(600, 300, 60, 2)
+  await wait(700)
+}
+await touchUp(1)
+
+// 手指 1 推摇杆走 3 秒，手指 2 中途翻滚（不 await stick，最后再等它）
+const walking = stick(640, 1100, 540, 990, 3000, 1)
+await wait(500)
+await tap(900, 500, 60, 2)
+await walking
+```
+
+- 同一个 `id` 上一次只能有一个手势：按住期间（包括 `tap` 长按 / `swipe` 进行中）再用同一 `id` 会报错，换一个 `id` 即可。
+- 同时按住最多 **10 根**手指（scrcpy 服务端上限，超过会报错；`tap/swipe/stick` 按住期间也占一根）。
+- 脚本停止 / 报错时，引擎会把所有还按着的手指全部抬起。
 
 ### `wait(ms)` — 等待
 

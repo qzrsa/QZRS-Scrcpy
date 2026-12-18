@@ -39,7 +39,7 @@ const TEMPLATE = `// 设备 API（坐标 = 视频像素坐标，与调试浮层�
 //   touchDown(x, y, id?)            按住手指（不抬）
 //   touchMove(x, y, id?)            移动已按住的手指
 //   touchUp(id?)                    抬起手指
-//   ★ 多指：以上触控 API 末参 id（0~63）指定手指，不同 id 可同时按/点（不传=默认手指）。
+//   ★ 多指：以上触控 API 末参 id（0~63）指定手指，不同 id 可同时按/点（不传=默认手指；同时最多 10 根）。
 //     例「按住开火 + 每0.7s连跳」：
 //       await touchDown(930, 560, 1)
 //       for (let i=0;i<10;i++){ await tap(600,300,60,2); await wait(700) }

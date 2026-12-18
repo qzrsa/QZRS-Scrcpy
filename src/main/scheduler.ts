@@ -73,7 +73,15 @@ export class ScriptScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null
   /** scriptId → 下一次触发时刻 */
   private nextAt = new Map<string, number>()
+  /** scriptId → 上次排程时的配置指纹（用于判断 interval 参数有没有变） */
+  private sigs = new Map<string, string>()
   private started = false
+
+  private static sigOf(s: ScriptSchedule): string {
+    return s.mode === 'interval'
+      ? `interval:${Number(s.everyMinutes)}:${s.serial ?? ''}`
+      : `daily:${s.at}:${s.serial ?? ''}`
+  }
 
   constructor(private deps: ScriptSchedulerDeps) {}
 
@@ -93,6 +101,7 @@ export class ScriptScheduler {
       this.timer = null
     }
     this.nextAt.clear()
+    this.sigs.clear()
   }
 
   /**
@@ -106,16 +115,24 @@ export class ScriptScheduler {
     }
     const now = this.now()
     const keep = new Map<string, number>()
+    const nextSigs = new Map<string, string>()
     for (const s of this.deps.getSchedules()) {
       if (!s || !s.enabled || !scheduleValid(s)) continue
       const fresh = computeNextRun(s, now)
       const prev = this.nextAt.get(s.scriptId)
-      // interval：沿用旧时刻，免得用户改个别的设置就把倒计时清零；
+      const sig = ScriptScheduler.sigOf(s)
+      // interval：只有在**配置没变**时才沿用旧时刻（免得用户改个别的设置就把倒计时清零）；
+      // 改了间隔时长/目标设备则按新配置重算 —— 旧实现只认 mode==='interval' 就沿用，
+      // 导致把「每 30 分钟」改成「每 5 分钟」要等旧的 30 分钟走完才生效。
       // daily：永远用新算的（改了 HH:MM 必须立刻生效）
-      const at = s.mode === 'interval' && prev !== undefined && prev > now ? prev : fresh
-      if (at !== null) keep.set(s.scriptId, at)
+      const at = s.mode === 'interval' && this.sigs.get(s.scriptId) === sig && prev !== undefined && prev > now ? prev : fresh
+      if (at !== null) {
+        keep.set(s.scriptId, at)
+        nextSigs.set(s.scriptId, sig)
+      }
     }
     this.nextAt = keep
+    this.sigs = nextSigs
     this.arm()
   }
 
@@ -150,6 +167,7 @@ export class ScriptScheduler {
     for (const s of due) {
       this.deps.log(`[定时] 到点：${s.scriptId}`)
       this.nextAt.delete(s.scriptId)
+      this.sigs.delete(s.scriptId)
       const serial = s.serial || this.deps.activeSerial()
       if (!serial) {
         this.deps.log('[定时] 当前没有正在投屏的设备，本次跳过（不补跑）')
@@ -165,14 +183,20 @@ export class ScriptScheduler {
     // 重排：due 的那些按新 now 重新算
     for (const s of due) {
       const next = computeNextRun(s, this.now())
-      if (next !== null) this.nextAt.set(s.scriptId, next)
+      if (next !== null) {
+        this.nextAt.set(s.scriptId, next)
+        this.sigs.set(s.scriptId, ScriptScheduler.sigOf(s))
+      }
     }
     // 兜底：配置里有但没排上的（新加的）
     for (const s of this.deps.getSchedules()) {
       if (!s || !s.enabled || !scheduleValid(s)) continue
       if (!this.nextAt.has(s.scriptId)) {
         const next = computeNextRun(s, this.now())
-        if (next !== null) this.nextAt.set(s.scriptId, next)
+        if (next !== null) {
+          this.nextAt.set(s.scriptId, next)
+          this.sigs.set(s.scriptId, ScriptScheduler.sigOf(s))
+        }
       }
     }
     this.arm()

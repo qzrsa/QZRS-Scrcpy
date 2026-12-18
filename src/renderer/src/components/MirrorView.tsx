@@ -171,8 +171,15 @@ export function MirrorView({
    * direction points) instead of combining into a 45° diagonal.
    */
   const groupStateRef = useRef<Map<string, GroupStickState>>(new Map())
-  /** synthetic pointer id allocator (negative to avoid colliding with mouse/finger) */
-  const nextPointerIdRef = useRef(-1)
+  /**
+   * synthetic pointer id allocator。
+   * 必须避开协议保留值：mouse = -1、finger = -4（见 protocol.ts 的 pointerIdToBigInt），
+   * 以及脚本引擎给用户的 0~63 正数 id。之前从 -1 开始递减 → 第一个键位绑定
+   * （通常就是 WASD 摇杆）和鼠标点击撞同一个 pointerId，scrcpy 会复用同一根指针，
+   * 按住 WASD 时点鼠标就失效/串手；第 4 个绑定又和触屏 'finger'(-4) 撞。
+   * 从 -100 起递减，留足空间给同时按下的多个键位，且不与任何保留值重叠。
+   */
+  const nextPointerIdRef = useRef(-100)
   /** mirror of the active keymap, kept in a ref so the keydown handler always reads the latest */
   const keymapRef = useRef<KeymapConfig | null>(keymap)
   keymapRef.current = keymap

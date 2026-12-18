@@ -73,6 +73,10 @@ export class ScrcpySession {
   private audioPending: { size: number; isConfig: boolean; pts: number } | null = null
   private audioBytesReceived = 0
 
+  // 控制通道（服务端 → 客户端，只有剪贴板同步）：TCP 会分包，必须跨 chunk 缓冲，
+  // 否则一条较长的剪贴板消息被切开时，后半截会被当垃圾丢掉（连累同一 chunk 的后续消息）。
+  private controlBuffer: Buffer = Buffer.alloc(0)
+
   // 实时统计：字节数（累计，采样算网速），帧数/pts（窗口值，采样后 reset 算帧率）
   private bytesReceived = 0
   private statFrames = 0
@@ -355,13 +359,11 @@ export class ScrcpySession {
         const codecId = buf.readUInt32BE(offset)
         offset += 4
         if (codecId === 0) {
-          this.cbs.onError(this.sessionId, '设备端视频流被禁用')
-          this.disposed = true
+          this.failProtocol('设备端视频流被禁用')
           break
         }
         if (codecId === 1) {
-          this.cbs.onError(this.sessionId, '设备端视频流配置错误')
-          this.disposed = true
+          this.failProtocol('设备端视频流配置错误')
           break
         }
         this.codec = codecIdToString(codecId)
@@ -373,8 +375,7 @@ export class ScrcpySession {
         if (buf.length - offset < 12) break
         const first = buf[offset]
         if (!(first & 0x80)) {
-          this.cbs.onError(this.sessionId, '协议错误：期望 session 头')
-          this.disposed = true
+          this.failProtocol('协议错误：期望 session 头')
           break
         }
         const width = buf.readUInt32BE(offset + 4)
@@ -398,8 +399,7 @@ export class ScrcpySession {
         const ptsFlags = buf.readBigUInt64BE(offset)
         const size = buf.readUInt32BE(offset + 8)
         if (size <= 0) {
-          this.cbs.onError(this.sessionId, '协议错误：无效帧长度')
-          this.disposed = true
+          this.failProtocol('协议错误：无效帧长度')
           break
         }
         const isConfig = (ptsFlags & PACKET_FLAG_CONFIG) !== 0n
@@ -556,25 +556,42 @@ export class ScrcpySession {
     this.cbs.onAudioDisabled(this.sessionId, reason)
   }
 
+  /**
+   * 协议层致命错误：通知上层并真正释放资源（socket / serverProc / adb forward）。
+   * 旧实现只置 disposed=true，会话对象还挂着 socket 与子进程，直到进程退出才释放。
+   */
+  private failProtocol(message: string): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.cbs.onError(this.sessionId, message)
+    void this.stop()
+  }
+
   private handleControlData(chunk: Buffer | string): void {
     const buf: Buffer = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+    // 必须累积：服务端消息可能被 TCP 拆到多个 chunk，未解析完的尾部留到下次
+    this.controlBuffer = this.controlBuffer.length === 0 ? buf : Buffer.concat([this.controlBuffer, buf])
+    const data = this.controlBuffer
     let offset = 0
-    while (offset < buf.length) {
-      const type = buf[offset]
+    while (offset < data.length) {
+      const type = data[offset]
       if (type === 0) {
-        if (buf.length - offset < 5) break
-        const len = buf.readUInt32BE(offset + 1)
-        if (buf.length - offset < 5 + len) break
-        const text = buf.subarray(offset + 5, offset + 5 + len).toString('utf8')
+        if (data.length - offset < 5) break
+        const len = data.readUInt32BE(offset + 1)
+        if (data.length - offset < 5 + len) break
+        const text = data.subarray(offset + 5, offset + 5 + len).toString('utf8')
         this.cbs.onClipboard(this.sessionId, text)
         offset += 5 + len
       } else if (type === 1) {
-        if (buf.length - offset < 9) break
+        if (data.length - offset < 9) break
         offset += 9
       } else {
+        // 未知类型：协议无法向前恢复，清掉缓冲避免无限增长
+        offset = data.length
         break
       }
     }
+    this.controlBuffer = offset === 0 ? data : data.subarray(offset)
   }
 
   private handleDisconnect(): void {
@@ -622,6 +639,7 @@ export class ScrcpySession {
     this.videoSocket = null
     this.audioSocket = null
     this.controlSocket = null
+    this.controlBuffer = Buffer.alloc(0)
 
     if (this.serverProc && !this.serverProc.killed) {
       try {

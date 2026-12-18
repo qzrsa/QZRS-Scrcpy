@@ -199,6 +199,12 @@ const SWIPE_STEP_MS = 16
 const STICK_SETTLE_MS = 40
 /** stick 按住期间重发 MOVE 的心跳（ms）：与实时摇杆 setInterval(33) 一致 */
 const STICK_TICK_MS = 33
+/**
+ * 同时按住的指针上限。scrcpy 服务端 PointersState 只跟踪 10 根指针
+ * （再多时服务端打一条 "Too many pointers, ignore event" 后静默丢弃该 DOWN），
+ * 引擎提前拦截并明确报错，避免脚本以为按住了、实际设备没收到。
+ */
+const MAX_SCRIPT_FINGERS = 10
 
 const pad2 = (n: number): string => String(n).padStart(2, '0')
 
@@ -541,18 +547,35 @@ export class ScriptEngine {
       return c
     }
 
+    /** 按住前检查并发手指数量（tap/swipe/touchDown/stick 共用） */
+    const ensureFingerCapacity = (): void => {
+      if (st.fingers.size >= MAX_SCRIPT_FINGERS) {
+        throw new ScriptApiError(`同时按住的手指已达上限 ${MAX_SCRIPT_FINGERS} 根（设备侧上限），请先 touchUp 一根再按`)
+      }
+    }
+
     const tapImpl = async (x: unknown, y: unknown, duration = 60, id?: unknown): Promise<void> => {
       checkStop()
       const pid = normalizeScriptPointerId(id)
-      // 该 pointerId 还按着时不能再 tap：同一个 pointerId 再发 DOWN 是非法指令，设备侧状态会乱。
+      // 该 pointerId 还按着（touchDown / 进行中的 tap/swipe）时不能再按：同一个 pointerId
+      // 再发 DOWN 是非法指令，设备侧状态会乱。
       // 多指场景用不同 id（如 touchDown(...,1) 按住 + tap(...,2) 连点）互不干扰。
       if (st.fingers.has(pid)) throw new ScriptApiError(`${fingerName(pid)}还按着（touchDown 之后要先 touchUp），不能接着 tap/swipe`)
       const px = posX(x, 'x')
       const py = posY(y, 'y')
+      ensureFingerCapacity()
       const d = Math.max(0, Number(duration) || 0)
       touch(0, px, py, 1, pid) // DOWN
-      if (d > 0) await sleep(d)
-      touch(1, px, py, 0, pid) // UP 必须先发出，再检查 stop（否则长按中停止会卡住手指）
+      // 按住期间也要登记：同一 id 的并发 touchDown/tap 才能被互斥拦住，
+      // 脚本报错/结束时 liftFinger 也能把长按中的手指抬起来。
+      st.fingers.set(pid, { x: px, y: py })
+      try {
+        if (d > 0) await sleep(d)
+      } finally {
+        // 先抬手指再检查 stop（否则长按中停止会卡住手指）；
+        // 已被 liftFinger 抬走（脚本结束/报错）则不再重复发 UP。
+        if (st.fingers.delete(pid)) touch(1, px, py, 0, pid)
+      }
       checkStop()
     }
 
@@ -564,18 +587,25 @@ export class ScriptEngine {
       const ay = posY(y1, 'y1')
       const bx = posX(x2, 'x2')
       const by = posY(y2, 'y2')
+      ensureFingerCapacity()
       const dur = Math.min(60_000, Math.max(30, Number(duration) || 300))
       const steps = Math.max(2, Math.round(dur / SWIPE_STEP_MS))
       touch(0, ax, ay, 1, pid) // DOWN
-      for (let i = 1; i < steps; i++) {
-        await sleep(dur / steps)
-        if (st.stopped) {
-          touch(1, bx, by, 0, pid) // 停止时也把手指抬起
-          throw new ScriptStoppedError()
+      st.fingers.set(pid, { x: ax, y: ay })
+      try {
+        for (let i = 1; i < steps; i++) {
+          await sleep(dur / steps)
+          if (st.stopped) throw new ScriptStoppedError()
+          const mx = ax + ((bx - ax) * i) / steps
+          const my = ay + ((by - ay) * i) / steps
+          st.fingers.set(pid, { x: mx, y: my })
+          touch(2, mx, my, 1, pid) // MOVE
         }
-        touch(2, ax + ((bx - ax) * i) / steps, ay + ((by - ay) * i) / steps, 1, pid) // MOVE
+      } finally {
+        // 正常结束 / stop / 报错都要抬手指（先抬再抛）。位置用终点，与旧行为一致；
+        // 已被 liftFinger 抬走的不重复发 UP。
+        if (st.fingers.delete(pid)) touch(1, bx, by, 0, pid)
       }
-      touch(1, bx, by, 0, pid) // UP
     }
 
     /**
@@ -593,6 +623,7 @@ export class ScriptEngine {
       if (st.fingers.has(pid)) throw new ScriptApiError(`${fingerName(pid)}还按着（上一次 touchDown 没配 touchUp），先 touchUp(${pid === 'finger' ? '' : String(pid)}) 再按`)
       const px = posX(x, 'x')
       const py = posY(y, 'y')
+      ensureFingerCapacity()
       touch(0, px, py, 1, pid)
       st.fingers.set(pid, { x: px, y: py })
     }
@@ -642,15 +673,21 @@ export class ScriptEngine {
       const bx = posX(dirX, 'x2')
       const by = posY(dirY, 'y2')
       const hold = Math.min(60_000, Math.max(0, Number(holdMs) || 0))
+      ensureFingerCapacity()
 
       touch(0, ax, ay, 1, pid) // DOWN：按在摇杆中心，游戏以这里为原点
       st.fingers.set(pid, { x: ax, y: ay })
       this.emitDebug(st, `[stick:${String(pid)}] ↓ 中心(${Math.round(ax)},${Math.round(ay)}) → (${Math.round(bx)},${Math.round(by)})，hold=${hold}ms`)
       await sleep(STICK_SETTLE_MS) // 跨帧，别让 DOWN 和 MOVE 挤进同一帧
       if (st.stopped) {
-        st.fingers.delete(pid)
-        touch(1, ax, ay, 0, pid)
+        if (st.fingers.delete(pid)) touch(1, ax, ay, 0, pid)
         throw new ScriptStoppedError()
+      }
+      if (!st.fingers.has(pid)) {
+        // 脚本已结束/报错 → liftFinger 已把这根手指抬走：不要再推方向、更不要重新登记
+        // （否则会继续发一串幽灵 MOVE/UP，旧实现会在这里重新 set 回 fingers）
+        this.emitDebug(st, `[stick:${String(pid)}] ✕ 已被引擎抬手，取消`)
+        return
       }
       st.fingers.set(pid, { x: bx, y: by })
       touch(2, bx, by, 1, pid) // 第一次推出方向
@@ -659,9 +696,9 @@ export class ScriptEngine {
       for (let i = 0; i < ticks; i++) {
         await sleep(STICK_TICK_MS)
         if (st.stopped || !st.fingers.has(pid)) {
-          // stop 或外部清理（liftFinger）已抬走这根手指 → 停止发 MOVE，避免"幽灵心跳"
-          st.fingers.delete(pid)
-          touch(1, bx, by, 0, pid)
+          // stop 或外部清理（liftFinger）已抬走这根手指 → 停止发 MOVE；还归自己才发 UP
+          const owned = st.fingers.delete(pid)
+          if (owned) touch(1, bx, by, 0, pid)
           if (st.stopped) throw new ScriptStoppedError()
           return
         }
@@ -671,8 +708,10 @@ export class ScriptEngine {
       if (rest > 0) await sleep(rest)
 
       // 只有这根手指还归我时才正常抬（若已被 liftFinger 抬走就不要重复发 UP）
-      if (st.fingers.delete(pid)) touch(1, bx, by, 0, pid)
-      this.emitDebug(st, `[stick:${String(pid)}] ↑ 完成（MOVE×${ticks + 1}）`)
+      if (st.fingers.delete(pid)) {
+        touch(1, bx, by, 0, pid)
+        this.emitDebug(st, `[stick:${String(pid)}] ↑ 完成（MOVE×${ticks + 1}）`)
+      }
       checkStop()
     }
 
@@ -903,6 +942,7 @@ export class ScriptEngine {
        *    手写的「DOWN + 一次 MOVE + wait」Game 侧多半收不到持续拖动。
        *
        * ★ 多指：末参 id（可选，0~63）指定手指。同一脚本里传不同 id 即可同时按住多根，
+       *   （tap/swipe/touchDown/stick 按住期间都占一根；同时最多 10 根，超过会直接报错）
        *   例如「按住开火 + 连跳」：
        *     await touchDown(930, 560, 1)          // 手指1 按住开火键
        *     for (let i=0;i<10;i++) { await tap(600, 300, 60, 2); await wait(700) }  // 手指2 每 0.7s 跳
