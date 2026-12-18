@@ -1,5 +1,5 @@
 import vm from 'node:vm'
-import type { ControlCommand, FindTemplatesResult, ScriptInfo, ScriptRunEvent, WaitImageResult } from '@shared/types'
+import type { ControlCommand, FindTemplatesResult, PointerId, ScriptInfo, ScriptRunEvent, WaitImageResult } from '@shared/types'
 import type { OcrResult } from './ocr'
 
 /**
@@ -142,10 +142,33 @@ interface RunState {
   /** 等待被唤醒的 stop 检查点（stop 时立即触发） */
   wake: Set<() => void>
   /**
-   * 当前按着的手指（touchDown 之后、touchUp 之前）。
-   * 脚本结束/报错/被停止时必须由引擎负责抬起，否则设备上会留下一根"死死按住"的手指。
+   * 当前按着的每根手指（touchDown 之后、touchUp 之前），按 pointerId 索引。
+   * 默认手指的 key 是 'finger'（旧 API 不带 id 时用它），多指 API 用数字 id。
+   * 脚本结束/报错/被停止时必须由引擎负责全部抬起，否则设备上会留下"死死按住"的手指。
    */
-  finger: { x: number; y: number } | null
+  fingers: Map<PointerId, { x: number; y: number }>
+}
+
+/**
+ * 脚本可用的 pointerId：默认 'finger'，或多指用的小正整数。
+ * 数字范围限制在 0~63 —— 避开键位映射用的负数 id 与协议保留的 mouse sentinel。
+ */
+type ScriptPointerId = 'finger' | number
+
+/** 把脚本传入的 pointerId 参数规范化；undefined = 默认手指 */
+function normalizeScriptPointerId(v: unknown): ScriptPointerId {
+  if (v === undefined || v === null) return 'finger'
+  if (v === 'finger') return 'finger'
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 63) return v
+  throw new ScriptApiError(`无效的 pointerId：${String(v)}（可用 0~63 的整数，或省略表示默认手指）`)
+}
+
+/**
+ * 错误消息里的手指称谓。默认手指保持原文案「手指」（旧脚本/旧断言依赖这些字样），
+ * 数字手指才带编号，如「手指 1」——这样单指脚本的错误信息一个字都没变。
+ */
+function fingerName(pid: ScriptPointerId): string {
+  return pid === 'finger' ? '手指' : `手指 ${pid}`
 }
 
 /** `run()` 的可选参数 */
@@ -295,7 +318,7 @@ export class ScriptEngine {
       maxRounds,
       timers: new Set(),
       wake: new Set(),
-      finger: null
+      fingers: new Map()
     }
     this.runs.set(runId, st)
     this.emit(st, { state: 'started', sessionId })
@@ -397,25 +420,27 @@ export class ScriptEngine {
     }
   }
 
-  /** 把手上的手指抬起来（幂等，视频没就绪或会话已断都静默跳过） */
+  /** 把所有还按着的手指抬起来（幂等，视频没就绪或会话已断都静默跳过） */
   private liftFinger(st: RunState): void {
-    const f = st.finger
-    if (!f) return
-    st.finger = null
+    if (st.fingers.size === 0) return
+    const held = [...st.fingers.entries()]
+    st.fingers.clear()
     try {
       const s = this.hooks.getVideoSize(st.sessionId)
       if (!s || s.width <= 0 || s.height <= 0) return
-      this.hooks.sendControl(st.sessionId, {
-        type: 'touch',
-        action: 1,
-        pointerId: 'finger',
-        x: Math.max(0, Math.round(f.x)),
-        y: Math.max(0, Math.round(f.y)),
-        width: s.width,
-        height: s.height,
-        pressure: 0,
-        buttons: 0
-      })
+      for (const [pointerId, f] of held) {
+        this.hooks.sendControl(st.sessionId, {
+          type: 'touch',
+          action: 1,
+          pointerId,
+          x: Math.max(0, Math.round(f.x)),
+          y: Math.max(0, Math.round(f.y)),
+          width: s.width,
+          height: s.height,
+          pressure: 0,
+          buttons: 0
+        })
+      }
     } catch {
       /* 会话没了就算了，不能让清理动作把引擎带崩 */
     }
@@ -472,13 +497,14 @@ export class ScriptEngine {
       action: 0 | 1 | 2,
       x: number,
       y: number,
-      pressure: number
+      pressure: number,
+      pointerId: ScriptPointerId = 'finger'
     ): void => {
       const { width, height } = size()
       this.hooks.sendControl(st.sessionId, {
         type: 'touch',
         action,
-        pointerId: 'finger',
+        pointerId,
         x: Math.max(0, Math.round(x)),
         y: Math.max(0, Math.round(y)),
         width,
@@ -515,38 +541,41 @@ export class ScriptEngine {
       return c
     }
 
-    const tapImpl = async (x: unknown, y: unknown, duration = 60): Promise<void> => {
+    const tapImpl = async (x: unknown, y: unknown, duration = 60, id?: unknown): Promise<void> => {
       checkStop()
-      // 手指还按着时不能再 tap：同一个 pointerId 再发 DOWN 是非法指令，设备侧状态会乱
-      if (st.finger) throw new ScriptApiError('手指还按着（touchDown 之后要先 touchUp），不能接着 tap/swipe')
+      const pid = normalizeScriptPointerId(id)
+      // 该 pointerId 还按着时不能再 tap：同一个 pointerId 再发 DOWN 是非法指令，设备侧状态会乱。
+      // 多指场景用不同 id（如 touchDown(...,1) 按住 + tap(...,2) 连点）互不干扰。
+      if (st.fingers.has(pid)) throw new ScriptApiError(`${fingerName(pid)}还按着（touchDown 之后要先 touchUp），不能接着 tap/swipe`)
       const px = posX(x, 'x')
       const py = posY(y, 'y')
       const d = Math.max(0, Number(duration) || 0)
-      touch(0, px, py, 1) // DOWN
+      touch(0, px, py, 1, pid) // DOWN
       if (d > 0) await sleep(d)
-      touch(1, px, py, 0) // UP 必须先发出，再检查 stop（否则长按中停止会卡住手指）
+      touch(1, px, py, 0, pid) // UP 必须先发出，再检查 stop（否则长按中停止会卡住手指）
       checkStop()
     }
 
-    const swipeImpl = async (x1: unknown, y1: unknown, x2: unknown, y2: unknown, duration = 300): Promise<void> => {
+    const swipeImpl = async (x1: unknown, y1: unknown, x2: unknown, y2: unknown, duration = 300, id?: unknown): Promise<void> => {
       checkStop()
-      if (st.finger) throw new ScriptApiError('手指还按着（touchDown 之后要先 touchUp），不能接着 tap/swipe')
+      const pid = normalizeScriptPointerId(id)
+      if (st.fingers.has(pid)) throw new ScriptApiError(`${fingerName(pid)}还按着（touchDown 之后要先 touchUp），不能接着 tap/swipe`)
       const ax = posX(x1, 'x1')
       const ay = posY(y1, 'y1')
       const bx = posX(x2, 'x2')
       const by = posY(y2, 'y2')
       const dur = Math.min(60_000, Math.max(30, Number(duration) || 300))
       const steps = Math.max(2, Math.round(dur / SWIPE_STEP_MS))
-      touch(0, ax, ay, 1) // DOWN
+      touch(0, ax, ay, 1, pid) // DOWN
       for (let i = 1; i < steps; i++) {
         await sleep(dur / steps)
         if (st.stopped) {
-          touch(1, bx, by, 0) // 停止时也把手指抬起
+          touch(1, bx, by, 0, pid) // 停止时也把手指抬起
           throw new ScriptStoppedError()
         }
-        touch(2, ax + ((bx - ax) * i) / steps, ay + ((by - ay) * i) / steps, 1) // MOVE
+        touch(2, ax + ((bx - ax) * i) / steps, ay + ((by - ay) * i) / steps, 1, pid) // MOVE
       }
-      touch(1, bx, by, 0) // UP
+      touch(1, bx, by, 0, pid) // UP
     }
 
     /**
@@ -555,30 +584,35 @@ export class ScriptEngine {
      * 为什么需要：不少游戏（尤其虚拟摇杆）在 DOWN 时把**落点当成摇杆原点**，
      * 方向要等 MOVE 才计算 —— 于是「直接在方向点上按一下」永远算出零位移
      * （录制的 WASD 回放没反应就是这个原因）。必须先按中心，再推到方向。
+     *
+     * 多指：传不同的 id（0~63）即可同时按住多根手指；不传 = 默认 'finger'（旧行为）。
      */
-    const touchDownImpl = async (x: unknown, y: unknown): Promise<void> => {
+    const touchDownImpl = async (x: unknown, y: unknown, id?: unknown): Promise<void> => {
       checkStop()
-      if (st.finger) throw new ScriptApiError('手指还按着（上一次 touchDown 没配 touchUp），先 touchUp() 再按')
+      const pid = normalizeScriptPointerId(id)
+      if (st.fingers.has(pid)) throw new ScriptApiError(`${fingerName(pid)}还按着（上一次 touchDown 没配 touchUp），先 touchUp(${pid === 'finger' ? '' : String(pid)}) 再按`)
       const px = posX(x, 'x')
       const py = posY(y, 'y')
-      touch(0, px, py, 1)
-      st.finger = { x: px, y: py }
+      touch(0, px, py, 1, pid)
+      st.fingers.set(pid, { x: px, y: py })
     }
 
-    const touchMoveImpl = async (x: unknown, y: unknown): Promise<void> => {
+    const touchMoveImpl = async (x: unknown, y: unknown, id?: unknown): Promise<void> => {
       checkStop()
-      if (!st.finger) throw new ScriptApiError('还没按下手指 —— 先 touchDown(x, y)')
+      const pid = normalizeScriptPointerId(id)
+      if (!st.fingers.has(pid)) throw new ScriptApiError(`还没按下${fingerName(pid)} —— 先 touchDown(x, y${pid === 'finger' ? '' : `, ${String(pid)}`})`)
       const px = posX(x, 'x')
       const py = posY(y, 'y')
-      touch(2, px, py, 1)
-      st.finger = { x: px, y: py }
+      touch(2, px, py, 1, pid)
+      st.fingers.set(pid, { x: px, y: py })
     }
 
-    const touchUpImpl = async (): Promise<void> => {
-      const f = st.finger
-      st.finger = null
+    const touchUpImpl = async (id?: unknown): Promise<void> => {
+      const pid = normalizeScriptPointerId(id)
+      const f = st.fingers.get(pid)
+      st.fingers.delete(pid)
       if (!f) return // 幂等：没按着就当无事发生，脚本收尾里可以放心调用
-      touch(1, f.x, f.y, 0) // 先抬手指，再查 stop（否则停止时手指会卡在屏幕上）
+      touch(1, f.x, f.y, 0, pid) // 先抬手指，再查 stop（否则停止时手指会卡在屏幕上）
       checkStop()
     }
 
@@ -597,39 +631,48 @@ export class ScriptEngine {
       cy: unknown,
       dirX: unknown,
       dirY: unknown,
-      holdMs = 0
+      holdMs = 0,
+      id?: unknown
     ): Promise<void> => {
       checkStop()
-      if (st.finger) throw new ScriptApiError('手指还按着（先 touchUp() 再用 stick）')
+      const pid = normalizeScriptPointerId(id)
+      if (st.fingers.has(pid)) throw new ScriptApiError(`${fingerName(pid)}还按着（先 touchUp() 再用 stick）`)
       const ax = posX(cx, 'x1')
       const ay = posY(cy, 'y1')
       const bx = posX(dirX, 'x2')
       const by = posY(dirY, 'y2')
       const hold = Math.min(60_000, Math.max(0, Number(holdMs) || 0))
 
-      touch(0, ax, ay, 1) // DOWN：按在摇杆中心，游戏以这里为原点
-      st.finger = { x: ax, y: ay }
-      this.emitDebug(st, `[stick] ↓ 中心(${Math.round(ax)},${Math.round(ay)}) → (${Math.round(bx)},${Math.round(by)})，hold=${hold}ms`)
+      touch(0, ax, ay, 1, pid) // DOWN：按在摇杆中心，游戏以这里为原点
+      st.fingers.set(pid, { x: ax, y: ay })
+      this.emitDebug(st, `[stick:${String(pid)}] ↓ 中心(${Math.round(ax)},${Math.round(ay)}) → (${Math.round(bx)},${Math.round(by)})，hold=${hold}ms`)
       await sleep(STICK_SETTLE_MS) // 跨帧，别让 DOWN 和 MOVE 挤进同一帧
-      st.finger = { x: bx, y: by }
-      touch(2, bx, by, 1) // 第一次推出方向
+      if (st.stopped) {
+        st.fingers.delete(pid)
+        touch(1, ax, ay, 0, pid)
+        throw new ScriptStoppedError()
+      }
+      st.fingers.set(pid, { x: bx, y: by })
+      touch(2, bx, by, 1, pid) // 第一次推出方向
 
       const ticks = Math.floor(hold / STICK_TICK_MS)
       for (let i = 0; i < ticks; i++) {
         await sleep(STICK_TICK_MS)
-        if (st.stopped) {
-          st.finger = null
-          touch(1, bx, by, 0) // 停止时也要把手指抬起来
-          throw new ScriptStoppedError()
+        if (st.stopped || !st.fingers.has(pid)) {
+          // stop 或外部清理（liftFinger）已抬走这根手指 → 停止发 MOVE，避免"幽灵心跳"
+          st.fingers.delete(pid)
+          touch(1, bx, by, 0, pid)
+          if (st.stopped) throw new ScriptStoppedError()
+          return
         }
-        touch(2, bx, by, 1) // 按住期间持续发 MOVE，等价于实时摇杆的 33ms 心跳
+        touch(2, bx, by, 1, pid) // 按住期间持续发 MOVE，等价于实时摇杆的 33ms 心跳
       }
       const rest = hold - ticks * STICK_TICK_MS
       if (rest > 0) await sleep(rest)
 
-      st.finger = null
-      touch(1, bx, by, 0) // UP
-      this.emitDebug(st, `[stick] ↑ 完成（MOVE×${ticks + 1}）`)
+      // 只有这根手指还归我时才正常抬（若已被 liftFinger 抬走就不要重复发 UP）
+      if (st.fingers.delete(pid)) touch(1, bx, by, 0, pid)
+      this.emitDebug(st, `[stick:${String(pid)}] ↑ 完成（MOVE×${ticks + 1}）`)
       checkStop()
     }
 
@@ -817,11 +860,14 @@ export class ScriptEngine {
 
     return {
       // ---- 基础 API（异步的都过 guard：不 await 也不产生 unhandledRejection）----
-      /** 点按。duration>0 时为长按（按下后等 duration 再抬起）。 */
-      tap: (x: unknown, y: unknown, duration?: number): Promise<void> => guard(tapImpl(x, y, duration)),
-      /** 滑动：(x1,y1) → (x2,y2)，duration 总时长 ms，内部按 ~16ms 步长插值 MOVE。 */
-      swipe: (x1: unknown, y1: unknown, x2: unknown, y2: unknown, duration?: number): Promise<void> =>
-        guard(swipeImpl(x1, y1, x2, y2, duration)),
+      /**
+       * 点按。duration>0 时为长按（按下后等 duration 再抬起）。
+       * 末参 id（可选，0~63）= 用哪根手指点；不传 = 默认手指。多指并行时给不同 id。
+       */
+      tap: (x: unknown, y: unknown, duration?: number, id?: unknown): Promise<void> => guard(tapImpl(x, y, duration, id)),
+      /** 滑动：(x1,y1) → (x2,y2)，duration 总时长 ms，内部按 ~16ms 步长插值 MOVE。末参 id 同 tap。 */
+      swipe: (x1: unknown, y1: unknown, x2: unknown, y2: unknown, duration?: number, id?: unknown): Promise<void> =>
+        guard(swipeImpl(x1, y1, x2, y2, duration, id)),
       /** 输入文本（scrcpy INJECT_TEXT，最长 300 字节，中文 OK）。超长直接报错，不静默截断。 */
       text: (s: unknown): void => {
         checkStop()
@@ -855,20 +901,32 @@ export class ScriptEngine {
        * 引擎在脚本结束/报错/被停止时会自动抬手，不会把手指卡在屏幕上。
        * ⚠️ 推摇杆请用 stick()：它会在 DOWN 之后跨一帧再推，并在按住期间持续发 MOVE；
        *    手写的「DOWN + 一次 MOVE + wait」Game 侧多半收不到持续拖动。
+       *
+       * ★ 多指：末参 id（可选，0~63）指定手指。同一脚本里传不同 id 即可同时按住多根，
+       *   例如「按住开火 + 连跳」：
+       *     await touchDown(930, 560, 1)          // 手指1 按住开火键
+       *     for (let i=0;i<10;i++) { await tap(600, 300, 60, 2); await wait(700) }  // 手指2 每 0.7s 跳
+       *     await touchUp(1)
+       *   每个 id 独立互斥：手指1 按着不影响手指2 的 tap/swipe/stick。
        */
-      touchDown: (x: unknown, y: unknown): Promise<void> => guard(touchDownImpl(x, y)),
-      /** 移动已按下的手指（必须先 touchDown）。 */
-      touchMove: (x: unknown, y: unknown): Promise<void> => guard(touchMoveImpl(x, y)),
-      /** 抬起手指（幂等）。 */
-      touchUp: (): Promise<void> => guard(touchUpImpl()),
+      touchDown: (x: unknown, y: unknown, id?: unknown): Promise<void> => guard(touchDownImpl(x, y, id)),
+      /** 移动已按下的手指（必须先 touchDown）。末参 id 指定哪根手指，不传 = 默认。 */
+      touchMove: (x: unknown, y: unknown, id?: unknown): Promise<void> => guard(touchMoveImpl(x, y, id)),
+      /** 抬起手指（幂等）。末参 id 指定哪根手指，不传 = 默认。 */
+      touchUp: (id?: unknown): Promise<void> => guard(touchUpImpl(id)),
       /**
        * 推摇杆：(xc,yc) 是摇杆中心，(xd,yd) 是推到的方向点，holdMs 是保持多久。
        *   await stick(540, 1200, 430, 1000, 800)   // 中心 → 左上，推住 0.8 秒
        * 内部：DOWN(中心) → 隔一帧 → MOVE(方向点) → 每 33ms 续 MOVE → UP。
        * 直接 tap(方向点) 是错的（游戏拿落点当原点，位移恒 0），所以摇杆只认这个 API。
+       *
+       * ★ 多指：末参 id（可选，0~63）指定哪根手指推摇杆。配合另一 id 的 tap 可边走边翻滚：
+       *   const walking = stick(640, 1100, 540, 990, 3000, 1)  // 不 await，手指1 持续走
+       *   await tap(900, 500, 60, 2)                            // 手指2 翻滚
+       *   await walking
        */
-      stick: (x1: unknown, y1: unknown, x2: unknown, y2: unknown, holdMs?: number): Promise<void> =>
-        guard(stickImpl(x1, y1, x2, y2, holdMs)),
+      stick: (x1: unknown, y1: unknown, x2: unknown, y2: unknown, holdMs?: number, id?: unknown): Promise<void> =>
+        guard(stickImpl(x1, y1, x2, y2, holdMs, id)),
       /** 等待 ms（可被 stop 提前唤醒）。 */
       wait: (ms: unknown): Promise<void> => guard(waitImpl(ms)),
       /**

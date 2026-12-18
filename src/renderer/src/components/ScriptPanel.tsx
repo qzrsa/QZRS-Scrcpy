@@ -33,9 +33,17 @@ interface TplItem {
 }
 
 const TEMPLATE = `// 设备 API（坐标 = 视频像素坐标，与调试浮层一致）：
-//   tap(x, y, duration=60)          点按；duration 大 = 长按
-//   swipe(x1, y1, x2, y2, ms=300)   滑动
-//   stick(xc, yc, xd, yd, ms)       推摇杆（DOWN 中心 → 推到方向 → 保持）
+//   tap(x, y, duration=60, id?)     点按；duration 大 = 长按
+//   swipe(x1, y1, x2, y2, ms=300, id?)  滑动
+//   stick(xc, yc, xd, yd, ms, id?)  推摇杆（DOWN 中心 → 推到方向 → 保持）
+//   touchDown(x, y, id?)            按住手指（不抬）
+//   touchMove(x, y, id?)            移动已按住的手指
+//   touchUp(id?)                    抬起手指
+//   ★ 多指：以上触控 API 末参 id（0~63）指定手指，不同 id 可同时按/点（不传=默认手指）。
+//     例「按住开火 + 每0.7s连跳」：
+//       await touchDown(930, 560, 1)
+//       for (let i=0;i<10;i++){ await tap(600,300,60,2); await wait(700) }
+//       await touchUp(1)
 //   text('hello')                   输入文本（≤300 字节）
 //   setClipboard('长文本', true)    写剪贴板 / 并粘贴（长文本用这个）
 //   key('BACK') / key(4)            按键（BACK HOME ENTER VOLUME_UP ... 或数字 keycode）
